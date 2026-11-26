@@ -5,7 +5,7 @@
 ## 把原片真正交到模型手里
 
 1. 简报写用户原话、锁定项、共同事实和要研究的问题。把准备用于核对接收的画面或声音细节单独留在 Codex 侧，交接时只说要核对的阶段和观察要求。
-2. Codex 从本地原文件解码并按时轴检查。Gemini 在本机已通过交互式 `agy` 的视频附件实测。在资源管理器选中原片并复制，在 `agy` 交互界面按 Ctrl+V，出现视频附件后发共享提示。需要手动协助时，用户只需附片或转回原始回复。其他网页或接口要先验证它实际接收视频附件，再记该入口为原片交付。
+2. Codex 从本地原文件解码并按时轴检查。Windows 已用交互式 `agy` 验证视频附件。在文件管理器选中原片并复制，在 `agy` 交互界面按 Ctrl+V 或终端的粘贴键，出现视频附件后发共享提示。macOS 首次使用时也按实际附件与片段观察核对。需要手动协助时，用户只需附片或转回原始回复。其他网页或接口要先验证它实际接收视频附件，再记该入口为原片交付。
 3. 现有 ACP 调用脚本给模型发送文字和 PNG/JPEG。这个通道送出的路径、文件名或单张截图各按实际类型记录。需要原片但传不上去时，报告缺口；用户同意用分镜时，准备贯穿同一段时轴的有序图片，标时间、输入、事件和已知遗漏，两边用同一组。音轨单独核实。
 
 ## 用内容核对接收
@@ -14,10 +14,11 @@
 - 有音频要求时，让模型给出所听到的事件与时间，Codex 对照原片音轨。无音轨、未验证音轨和已核对音轨分别照实记录。
 - 独立出稿可用下面的脚本固定原片与共享提示，并检查两份回执的结构。遇到自然语言回执，先保留原文，再由 Codex 转录其中明确说过的观察、时间和建议。时间或事实缺失就补问或标明缺口。脚本返回 `needs_visual_verification` 时，由 Codex 对照原片完成核对。
 
-```powershell
-$handoff = "$env:USERPROFILE\.codex\skills\multi-model-teamwork\scripts\video_handoff.py"
-python $handoff prepare --video "D:\path\reference.mp4" --brief "D:\path\brief.txt" --out "D:\path\handoff"
-python $handoff check --packet "D:\path\handoff" --gemini "D:\path\gemini-draft.json" --codex "D:\path\codex-draft.json"
+示例从 Skill 目录运行。Windows 使用 `python` 时替换 `python3`。路径按实际文件填写，输出目录用项目的本地证据目录。
+
+```sh
+python3 scripts/video_handoff.py prepare --video "reference.mp4" --brief "brief.txt" --out "handoff"
+python3 scripts/video_handoff.py check --packet "handoff" --gemini "gemini-draft.json" --codex "codex-draft.json"
 ```
 
 需要用音轨作为依据时给 `prepare` 加 `--audio-required`。用分镜的任务照实保留分镜证据，原片回执检查适用于两边确实获得了原视频的任务。

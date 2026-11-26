@@ -8,22 +8,53 @@
 - 单个开放的玩法或美术问题先拿 Gemini 的制作指令，实现后对同一个候选复审。
 - 核心方向未定时，双方拿同一份原材，各自先出稿。Codex 汇报实质分歧和验证办法，方向确定后由 Gemini 排制作批次，Codex 派工并实玩。高影响改动由未参与实现的 Codex 子代理查漏。
 
-## 在 Windows 安装
+## 安装与同步
 
-准备 Codex、Python 3.11 或更新版本，以及已登录并能调用 Gemini 4 Neon High 的 Antigravity CLI（`agy`）。确保 PowerShell 能运行 `agy`。如果它没有加入 `PATH`，可在启动 Codex 的环境里把 `AGY_EXE` 指到可执行文件的绝对路径。
+两台电脑以 GitHub 的 `main` 为共同版本。每台电脑准备 Codex、Python 3.11 或更新版本，并在本机运行 Antigravity CLI（`agy`）登录 Google 账号，发一句简单问题确认能用 Gemini 4 Neon High。仓库同步 Skill 文档和脚本。Gemini 登录、会话、代理配置和项目素材按设备单独管理。[Antigravity CLI 安装](https://antigravity.google/docs/getting-started?tab=cli)
 
-```powershell
-git clone https://github.com/tmddwyaaa-source/multi-model-teamwork.git "$env:USERPROFILE\.codex\skills\multi-model-teamwork"
+### macOS
+
+在终端使用已安装的 [GitHub CLI](https://cli.github.com/)。第一次执行 `gh auth login`，用有权访问私有仓库的账号登录。已经登录可跳过。
+
+```sh
+mkdir -p "$HOME/.agents/skills"
+gh repo clone tmddwyaaa-source/multi-model-teamwork "$HOME/.agents/skills/multi-model-teamwork"
 ```
 
-私有仓库需要用有访问权限的 GitHub 账号克隆。若已装有同名 Skill，可先备份原目录，再克隆到该位置。用新 Codex 会话试运行。
+日常更新用这条命令。
 
-> 使用 `$multi-model-teamwork`。我想新增一个球场机关。让 Gemini 和 Codex 基于同一份材料独立给方案，先告诉我两边的主要分歧，等我确认玩法方向再制作。
+```sh
+git -C "$HOME/.agents/skills/multi-model-teamwork" pull --ff-only
+```
+
+使用 Google 的默认安装位置时，终端若找不到 `agy`，可以直接运行 `"$HOME/.local/bin/agy"` 完成登录。Skill 自带的调用脚本也会查找该位置。
+
+### Windows
+
+已登录 GitHub CLI 后，在 PowerShell 运行下列命令。已安装并连接到本仓库的电脑直接用下面的同步命令。
+
+```powershell
+gh repo clone tmddwyaaa-source/multi-model-teamwork "$env:USERPROFILE\.codex\skills\multi-model-teamwork"
+```
+
+日常更新用这条命令。
+
+```powershell
+git -C "$env:USERPROFILE\.codex\skills\multi-model-teamwork" pull --ff-only
+```
+
+如果已经有同名 Skill，先备份现有文件，再接入仓库。首次安装和更新后，开一个新 Codex 会话试用。
+
+## 试用
+
+> 使用 `$multi-model-teamwork`。让 Gemini 只做文字评审，为一个球场机关给一条可执行的设计指令。告诉我实际调用的模型和耗时，先不改项目。
+
+确认调用成功后，再选一个玩法或美术方向未定的任务，要求两边各出一份方案。
 
 ## 当前实测范围
 
-- 文字和 PNG/JPEG 使用仓库自带的 [Gemini 调用脚本](scripts/gemini_review.py)。制作阶段可复用同一个 Gemini 会话。可选的 `--windows-proxy` 需要运行者自行准备代理启动器，并通过 `AGY_WINDOWS_PROXY` 提供 `.ps1` 的绝对路径。启动器需能转发 `acp --sandbox`。
-- 原片附件通过交互式 `agy` 验证过短片的片头、中段和片尾。完整视频目前依赖该附件入口，按实际看到的内容记录覆盖，音轨单独核对。[原片交接说明](references/video-handoff.md)
-- 下一轮项目实测重点是验到受影响的交互状态、玩家最终行为，以及线上实际运行的版本和关键操作。[批次记录](references/round-record.md)
+- 文字和 PNG/JPEG 使用仓库自带的 [Gemini 调用脚本](scripts/gemini_review.py)。它优先使用 `AGY_EXE` 或 `PATH`，然后尝试官方安装位置。自定义安装可把 `AGY_EXE` 设为可执行文件的绝对路径。Windows 需要专用代理时，可指定 `AGY_WINDOWS_PROXY` 指向本机的 PowerShell 启动器，再使用 `--windows-proxy`。启动器需能转发 `acp --sandbox`。
+- Windows 已用交互式 `agy` 的视频附件核对短片的片头、中段和片尾。macOS 初次用附件时同样核对实际接收和覆盖的片段。音轨单独核对。[原片交接说明](references/video-handoff.md)
+- 下一轮项目实测重点是受影响的交互状态、玩家最终行为，以及线上实际运行的版本和关键操作。[批次记录](references/round-record.md)
 
 执行流程见 [SKILL.md](SKILL.md)。

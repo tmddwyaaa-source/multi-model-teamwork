@@ -43,10 +43,11 @@ Codex 集成并从用户实际使用的入口复现，记录候选版本、宿�
 
 文字和 PNG/JPEG 用[现有调用脚本](scripts/gemini_review.py)，以 UTF-8 简报传入获准送审的材料。调用前显示「Gemini · 阶段 · 媒体类型」，收到有效回复后显示模型、实际接收的媒体、是否续接、耗时以及工具有返回的用量。会话标识留在本地记录。
 
-```powershell
-$bridge = "$env:USERPROFILE\.codex\skills\multi-model-teamwork\scripts\gemini_review.py"
-python $bridge --role round-plan --prompt-file "D:\path\round-brief.txt"
-python $bridge --role round-review --resume-session "<session_id>" --prompt-file "D:\path\candidate.txt" --image "D:\path\frame-01.png"
+示例从 Skill 目录运行。macOS 用 `python3`，Windows 按本机安装使用 `python`。把文件名换成本轮材料的绝对路径。
+
+```sh
+python3 scripts/gemini_review.py --role round-plan --prompt-file "round-brief.txt"
+python3 scripts/gemini_review.py --role round-review --resume-session "<session_id>" --prompt-file "candidate.txt" --image "frame-01.png"
 ```
 
-同一制作会话一次提交一个请求。无图时省略 `--image`，多图就重复该参数。已配置本机代理启动器时可加 `--windows-proxy`。换 Codex 会话、上下文压缩或从看原片的入口切换到制作入口时，先读批次记录，按已确认方向、最后候选和下一步恢复。确认旧 Gemini 会话无法续接时，用同一记录重建上下文并标明新会话。启用 Multi-Window M 时由 M1 统一调度和收口；同时匹配 `gemini-game-review` 时由本 Skill 统一发起同一版本同一问题的调用。
+同一制作会话一次提交一个请求。无图时省略 `--image`，多图就重复该参数。Windows 已配置 AGY_WINDOWS_PROXY 时可加 `--windows-proxy`。换 Codex 会话、上下文压缩或从看原片的入口切换到制作入口时，先读批次记录，按已确认方向、最后候选和下一步恢复。确认旧 Gemini 会话无法续接时，用同一记录重建上下文并标明新会话。启用 Multi-Window M 时由 M1 统一调度和收口；同时匹配 `gemini-game-review` 时由本 Skill 统一发起同一版本同一问题的调用。

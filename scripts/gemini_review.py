@@ -171,6 +171,8 @@ def prompt_blocks(prompt_path, image_paths, role="review"):
 
 def cli_command(use_windows_proxy):
     if use_windows_proxy:
+        if os.name != "nt":
+            raise ReviewError("--windows-proxy 仅适用于 Windows。")
         launcher = os.environ.get("AGY_WINDOWS_PROXY")
         powershell = shutil.which("pwsh") or shutil.which("powershell")
         if not launcher or not Path(launcher).is_file() or not powershell:
@@ -178,8 +180,16 @@ def cli_command(use_windows_proxy):
         return [powershell, "-NoProfile", "-File", str(Path(launcher).resolve()), "acp", "--sandbox"]
     cli = os.environ.get("AGY_EXE") or shutil.which("agy")
     if not cli:
-        raise ReviewError("找不到 agy，请加入 PATH 或设置 AGY_EXE。")
-    return [str(Path(cli).resolve()), "acp", "--sandbox"]
+        local_app_data = os.environ.get("LOCALAPPDATA") if os.name == "nt" else None
+        if local_app_data:
+            default = Path(local_app_data) / "agy" / "bin" / "agy.exe"
+        else:
+            default = Path.home() / ".local" / "bin" / "agy"
+        if default.is_file():
+            cli = default
+    if not cli:
+        raise ReviewError("找不到 agy，请按官方说明安装，或设置 AGY_EXE 为可执行文件的绝对路径。")
+    return [str(Path(cli).expanduser().resolve()), "acp", "--sandbox"]
 
 
 def review(args, started):
