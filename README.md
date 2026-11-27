@@ -45,6 +45,11 @@ git -C "$env:USERPROFILE\.codex\skills\multi-model-teamwork" pull --ff-only
 
 如果已经有同名 Skill，先备份现有文件，再接入仓库。首次安装和更新后，开一个新 Codex 会话试用。
 
+## 可选模板
+
+- [3D WebGL 创作提示词](templates/3d-webgl-game-prompt.md) 用于一次生成一款原创 3D 游戏的三阶段制作指令。把文件交给策划 Agent，或者让 Codex 与 Gemini 先独立提案，方向确认后用模板出一份开发提示。仅在明确选择三阶段 WebGL 制作时启用。
+- [项目 AGENTS.md 样例](templates/project-AGENTS.md.example) 用于希望每次打开某个项目时都有协作入口的情况。复制到实际项目根目录，命名为 `AGENTS.md`，填写入口、约束、记录和验收路径。Gemini 调用读取本次显式传入的简报，Codex 在送审时附上适用的项目约定。
+
 ## 试用
 
 > 使用 `$multi-model-teamwork`。让 Gemini 只做文字评审，为一个球场机关给一条可执行的设计指令。告诉我实际调用的模型和耗时，先不改项目。
