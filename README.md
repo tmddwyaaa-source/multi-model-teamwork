@@ -45,6 +45,10 @@ git -C "$env:USERPROFILE\.codex\skills\multi-model-teamwork" pull --ff-only
 
 如果已经有同名 Skill，先备份现有文件，再接入仓库。首次安装和更新后，开一个新 Codex 会话试用。
 
+## 在项目中执行
+
+需要复用开工规则和实际派工时，按[可执行制作批次](references/execution.md)在候选项目运行接入命令。它把项目规则挂到 Codex 会读取的 `AGENTS.md`，随后把 Gemini 的设计指令交给 Codex 工作器，并检查最终候选的双路验收。
+
 ## 可选模板
 
 - [3D WebGL 创作提示词](templates/3d-webgl-game-prompt.md) 用于一次生成一款原创 3D 游戏的三阶段制作指令。把文件交给策划 Agent，或者让 Codex 与 Gemini 先独立提案，方向确认后用模板出一份开发提示。仅在明确选择三阶段 WebGL 制作时启用。
