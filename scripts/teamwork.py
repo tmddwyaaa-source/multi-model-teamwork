@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 import re
 import shutil
 import subprocess
@@ -11,17 +12,20 @@ import sys
 import tempfile
 import time
 
-from gemini_review import MODEL
+from gemini_review import MODEL, ReviewError, review as gemini_review
 
 
 BRIDGE = Path(__file__).with_name("gemini_review.py")
 RULES = BRIDGE.parent.parent / "rules" / "GEMINI.md"
+FRONTEND = BRIDGE.parent.parent / "references" / "upstream" / "gemini-frontend-design" / "SKILL.md"
 BEGIN = "<!-- multi-model-teamwork:begin -->"
 END = "<!-- multi-model-teamwork:end -->"
+PREVIOUS_RULE_SHA256 = "35a1a1153cb4caa91b6b3c62e08d1143a3d31a8fd36d2edf58d716935c085896"
 PROJECT_RULE = f"""{BEGIN}
 ## 双模型制作
 - 主控先核对项目入口、已确认设计和验收目标。明确的小改直接做。关键未定方向按 $multi-model-teamwork 的独立提案流程。
-- 影响整屏、核心玩法或未定美术方向时，先准备实际入口的全屏基线、关键状态和锁定项，再用该 Skill 的 scripts/teamwork.py 执行 plan、build、test、review、check。用隔离的候选分支或工作目录，工程与设计验证均对应本轮最终候选。
+- 开局确认核心玩法并写入项目设计记录。美术制作沿用已确认的规则、输入和结算。需要调整玩法时，先拿证据确认取舍，再更新设计记录。
+- 有具体视觉选择的界面、场景或反馈任务，准备真实基线和锁定项后用该 Skill 的 scripts/teamwork.py 美术派工。Gemini 发美术制作和返工单，主控负责隔离工作区、提交候选和工程验收。
 - 通过脚本收到「工作器任务」时按任务单实现，仅修改允许范围，交回结果和自测。主控接手复验。
 {END}"""
 
@@ -92,10 +96,27 @@ def install(args):
         raise WorkflowError("请核对项目实际加载的规则文件，再手动合并协作规则。")
     contents = path.read_bytes() if path.exists() else b""
     contents.decode("utf-8-sig")
-    if BEGIN.encode() in contents and END.encode() in contents:
-        return {"status": "already_configured", "path": str(path)}
-    if BEGIN.encode() in contents or END.encode() in contents:
-        raise WorkflowError("现有 AGENTS.md 的协作标记不成对，请先检查文件。")
+    start, end = BEGIN.encode(), END.encode()
+    if start in contents or end in contents:
+        if contents.count(start) != 1 or contents.count(end) != 1 or contents.index(start) > contents.index(end):
+            raise WorkflowError("现有 AGENTS.md 的协作标记不成对，请先检查文件。")
+        left, right = contents.index(start), contents.index(end) + len(end)
+        current = contents[left:right].replace(b"\r\n", b"\n")
+        expected = PROJECT_RULE.encode("utf-8")
+        if current == expected:
+            return {"status": "already_configured", "path": str(path)}
+        if hashlib.sha256(current).hexdigest() != PREVIOUS_RULE_SHA256:
+            raise WorkflowError("此项目的协作段已经自定义。请手动合并新版美术派工约定。")
+        if b"\r\n" in contents[left:right]:
+            expected = expected.replace(b"\n", b"\r\n")
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
+            temp = Path(output.name)
+            output.write(contents[:left] + expected + contents[right:])
+        try:
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+        return {"status": "upgraded", "path": str(path)}
     with path.open("ab") as file:
         if contents.strip():
             file.write(b"\n\n")
@@ -131,7 +152,9 @@ def plan_record(args):
     plan = load(args.round / "plan.json")
     if Path(plan["project"]) != args.project:
         raise WorkflowError("这份制作指令属于另一个项目目录。")
-    for item in [plan["brief"], plan["rules"], *plan["images"]]:
+    materials = [plan["brief"], plan["rules"], *plan["images"]]
+    materials.extend(plan[key] for key in ("gameplay_lock", "frontend") if key in plan)
+    for item in materials:
         if digest(args.round / item["file"]) != item["sha256"]:
             raise WorkflowError(f"开工材料已变化：{item['file']}")
     return plan
@@ -171,6 +194,89 @@ def call_gemini(args, role, prompt, images, log, session=None):
     return response["session_id"], payload
 
 
+def call_director(args, plan, folder, prompt, images, session=None):
+    from gemini_director import ACP_TOOL, server_for
+
+    server = server_for(args, folder, plan)
+    request = SimpleNamespace(prompt_file=prompt, image=images, role="art-dispatch",
+                              windows_proxy=args.windows_proxy, resume_session=session,
+                              timeout=args.timeout + args.worker_timeout)
+    emit({"status": "calling", "model": MODEL, "role": "art-dispatch",
+          "images": len(images), "frontend_skill": "frontend" in plan})
+    start = time.monotonic()
+    try:
+        response = gemini_review(request, start, mcp_servers=[server], permitted_tool=ACP_TOOL)
+    except (ReviewError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        save(folder / "gemini.raw.json", {"status": "error", "error": str(exc)})
+        raise WorkflowError(f"Gemini 美术指挥回合未完整返回，查看 {folder}") from exc
+    save(folder / "gemini.raw.json", response)
+    emit({"status": "received", "model": MODEL, "seconds": round(time.monotonic() - start, 1),
+          "resumed": response["resumed"]})
+    receipt = folder / "order.json"
+    return response, load(receipt) if receipt.is_file() else None
+
+
+def director_context(args, plan):
+    text = "\n\n".join(required_text(args.round / plan[field]["file"])
+                         for field in ("rules", "brief", "gameplay_lock"))
+    if "frontend" in plan:
+        text += ("\n\n以下是 Google 官方前端设计指南。结合已锁定的玩法、美术和素材限制取用适用部分。\n"
+                 + required_text(args.round / plan["frontend"]["file"]))
+    return text
+
+
+def start_art_direction(args, plan):
+    plan["direct_art"] = args.direct_art
+    plan["gameplay_lock"] = snapshot(args.gameplay_lock, args.round, "gameplay-lock.txt")
+    if args.direct_art == "interface":
+        plan["frontend"] = snapshot(FRONTEND, args.round, "frontend-skill.md")
+    folder = new_attempt(args.round / "design-dispatch")
+    prompt = folder / "design-request.txt"
+    put(prompt, director_context(args, plan) +
+        "\n\n本轮已授权美术范围：" + ", ".join(plan["allowed"]) +
+        "\n确认素材足以做具体决定后，直接调用 dispatch_codex 发第一张美术工单。"
+        "工单包含位置、改法和通过条件。除 dispatch_codex 外不要调用任何工具。若素材不足或者需要改动已锁定规则，说明要补什么，暂停派工。"
+        "收到工作器回执后，只汇报开工或失败，留待同版本截图复审。")
+    response, order = call_director(args, plan, folder, prompt,
+        [args.round / item["file"] for item in plan["images"]])
+    if order is None:
+        raise WorkflowError(f"Gemini 没有完成派工。查看 {folder / 'gemini.raw.json'}")
+    if head(args.project) != plan["base"]:
+        raise WorkflowError("首张工单完成时基线提交已经变化。")
+    plan.update(session=response["session_id"], directives=order["directives"], received_at=now())
+    save(args.round / "plan.json", plan)
+    save(args.round / "build.json", {
+         "base": plan["base"], "finished_at": now(), "source": order["source"]})
+    return {"status": "build_returned", "base": plan["base"],
+            "source": order["source"], "files": order["files"]}
+
+
+def review_art_direction(args, plan, revision, folder, evidence, images):
+    args.worker_model = plan.get("worker_model")
+    args.worker_effort = plan.get("worker_effort")
+    args.worker_timeout = plan["worker_timeout"]
+    prompt = folder / "review-request.txt"
+    put(prompt, director_context(args, plan) + "\n\n候选提交 " + revision +
+        "\n最初的制作判断\n" + json.dumps(plan["directives"], ensure_ascii=False) +
+        "\n当前候选在实际入口的证据\n" + required_text(folder / evidence["file"]) +
+        "\n若存在具体的美术偏差且可在授权范围内修复，调用 dispatch_codex 直接发返工单。"
+        "返工后须重新取证；若材料不足或需要改已定玩法，说明缺口并保持待验。"
+        '\n最终返回 JSON：{"verdict":"pass|changes|insufficient","observations":"按证据写清结论"}。')
+    response, order = call_director(args, {**plan, "base": revision}, folder, prompt,
+        [folder / item["file"] for item in images], plan["session"])
+    if order:
+        # The inspected commit has already been superseded. Even a pass in the prose is stale.
+        return {"verdict": "changes", "observations": "Gemini 已直接发返工单。提交新候选后重新实测与复审。",
+                "source": order["source"], "directives": order["directives"]}
+    content = response["reply"].strip()
+    fenced = re.fullmatch(r"\x60{3}(?:json)?\s*(.*?)\s*\x60{3}", content, re.S)
+    result = json.loads(fenced.group(1) if fenced else content)
+    if not isinstance(result, dict):
+        raise WorkflowError("Gemini 美术复审缺少有效结论。")
+    # Dispatch provenance comes from the MCP receipt, never from model prose.
+    return {key: result.get(key) for key in ("verdict", "observations")}
+
+
 def validate_directives(result):
     if result.get("decision") != "ready":
         reason = result.get("reason")
@@ -189,11 +295,20 @@ def plan(args):
     require_clean(args.project)
     revision = head(args.project)
     allowed = normalize_scope(args.allow)
+    direct_art = getattr(args, "direct_art", None)
+    if direct_art and not args.gameplay_lock:
+        raise WorkflowError("Gemini 美术直接派工需要 --gameplay-lock 指向已确认的玩法和约束。")
     args.round.mkdir(parents=True, exist_ok=False)
     brief = snapshot(args.brief, args.round, "brief.txt")
     rules = snapshot(RULES, args.round, "GEMINI.md")
     images = [snapshot(img, args.round, f"baseline-{i}{img.suffix.lower()}")
               for i, img in enumerate(args.image, 1)]
+    if direct_art:
+        return start_art_direction(args, {
+            "project": str(args.project), "base": revision, "allowed": allowed,
+            "brief": brief, "rules": rules, "images": images, "worker_timeout": args.worker_timeout,
+            "worker_model": args.worker_model, "worker_effort": args.worker_effort,
+        })
     prompt = args.round / "design-request.txt"
     put(prompt, required_text(args.round / rules["file"]) + "\n\n" +
         required_text(args.round / brief["file"]) + "\n\n" +
@@ -332,27 +447,35 @@ def review(args):
     evidence = snapshot(args.evidence, folder, "evidence.txt")
     images = [snapshot(img, folder, f"candidate-{i}{img.suffix.lower()}")
               for i, img in enumerate(args.image, 1)]
-    prompt = folder / "review-request.txt"
-    brief = required_text(args.round / plan["brief"]["file"])
-    rules = required_text(args.round / plan["rules"]["file"])
-    put(prompt, rules + "\n\n" + brief + "\n\n候选提交 " + revision +
-        "\n已交给 GPT 的制作指令\n" + json.dumps(plan["directives"], ensure_ascii=False) +
-        "\n本次真实入口和状态记录\n" + required_text(folder / evidence["file"]) +
-        '\n仅返回 JSON：{"verdict":"pass|changes|insufficient","observations":"基于所见的具体验收结论"}。'
-        "只有所有指令涉及的体验证据齐备且通过时才用 pass。")
-    _, result = call_gemini(args, "round-review", prompt,
-        [folder / img["file"] for img in images], folder / "gemini-review.raw.json", plan["session"])
+    if plan.get("direct_art"):
+        result = review_art_direction(args, plan, revision, folder, evidence, images)
+    else:
+        prompt = folder / "review-request.txt"
+        brief = required_text(args.round / plan["brief"]["file"])
+        rules = required_text(args.round / plan["rules"]["file"])
+        put(prompt, rules + "\n\n" + brief + "\n\n候选提交 " + revision +
+            "\n已交给 GPT 的制作指令\n" + json.dumps(plan["directives"], ensure_ascii=False) +
+            "\n本次真实入口和状态记录\n" + required_text(folder / evidence["file"]) +
+            '\n仅返回 JSON：{"verdict":"pass|changes|insufficient","observations":"基于所见的具体验收结论"}。'
+            "只有所有指令涉及的体验证据齐备且通过时才用 pass。")
+        _, result = call_gemini(args, "round-review", prompt,
+            [folder / img["file"] for img in images], folder / "gemini-review.raw.json", plan["session"])
     if result.get("verdict") not in ("pass", "changes", "insufficient") or not (
         isinstance(result.get("observations"), str) and result["observations"].strip()
     ):
         raise WorkflowError("设计复审缺少有效结论。")
-    _, current = candidate(args)
-    if current != revision:
-        raise WorkflowError("复审期间候选发生变化。")
+    if result.get("source") == "gemini_mcp":
+        if head(args.project) != revision:
+            raise WorkflowError("返工期间候选提交发生变化。")
+        verify_paths(changes(args.project, revision), plan["allowed"])
+    else:
+        _, current = candidate(args)
+        if current != revision:
+            raise WorkflowError("复审期间候选发生变化。")
+    details = {key: result[key] for key in ("verdict", "observations", "source", "directives") if key in result}
     save(folder / "result.json", {"candidate": revision, "evidence": evidence,
-         "images": images, "at": now(), **{k: result[k] for k in ("verdict", "observations")}})
-    return {"status": "design_" + result["verdict"], "candidate": revision,
-            "observations": result["observations"]}
+         "images": images, "at": now(), **details})
+    return {"status": "design_" + result["verdict"], "candidate": revision, **details}
 
 
 def check(args):
@@ -386,6 +509,12 @@ def main():
     start.add_argument("--brief", type=Path, required=True)
     start.add_argument("--image", type=Path, action="append", required=True)
     start.add_argument("--allow", action="append", required=True)
+    start.add_argument("--direct-art", choices=("interface", "world"),
+                       help="Let Gemini issue scoped visual work orders")
+    start.add_argument("--gameplay-lock", type=Path, help="Approved gameplay and implementation constraints")
+    start.add_argument("--worker-timeout", default=150, type=int)
+    start.add_argument("--worker-model")
+    start.add_argument("--worker-effort", choices=("low", "medium", "high"))
     worker = commands.add_parser("build")
     worker.add_argument("--worker-model", help="Override the local Codex model for this batch")
     worker.add_argument("--worker-effort", choices=("low", "medium", "high"),

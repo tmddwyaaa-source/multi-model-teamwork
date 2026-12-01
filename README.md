@@ -49,6 +49,8 @@ git -C "$env:USERPROFILE\.codex\skills\multi-model-teamwork" pull --ff-only
 
 需要复用开工规则和实际派工时，按[可执行制作批次](references/execution.md)在候选项目运行接入命令。它把项目规则挂到 Codex 会读取的 `AGENTS.md`，随后把 Gemini 的设计指令交给 Codex 工作器，并检查最终候选的双路验收。
 
+具体美术任务可用同一入口的「Gemini 直接派工」。Gemini 可以在明确的视觉范围发制作单与返工单，已确认玩法作为约束，Codex 负责同版本实跑验收。
+
 ## 可选模板
 
 - [3D WebGL 创作提示词](templates/3d-webgl-game-prompt.md) 用于一次生成一款原创 3D 游戏的三阶段制作指令。把文件交给策划 Agent，或者让 Codex 与 Gemini 先独立提案，方向确认后用模板出一份开发提示。仅在明确选择三阶段 WebGL 制作时启用。

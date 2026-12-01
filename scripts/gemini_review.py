@@ -23,6 +23,12 @@ ROLE = (
 
 
 ROLE_PROMPTS = {
+    "art-dispatch": (
+        "你负责本批已经授权的具体游戏美术制作决策。"
+        "唯一允许调用的工具是 dispatch_codex。直接使用传入的文字与图片；浏览、读文件、搜索和其他工具都不在本次任务范围。派工通过工具提交。"
+        "保留已定玩法、操作语义、素材约束及工程范围。使用收到的素材判断当前范围。"
+        "证据不足或需要改变锁定内容时，把缺项或取舍直接写出来。"
+    ),
     "review": ROLE,
     "round-plan": (
         "你是本轮游戏的玩法和美术制作负责人。基于用户原话、已锁定的设计和 Codex 核实的现状，"
@@ -84,9 +90,10 @@ class ReviewError(Exception):
 
 
 class Acp:
-    def __init__(self, process, deadline):
+    def __init__(self, process, deadline, *, permitted_tool=None):
         self.process = process
         self.deadline = deadline
+        self.permitted_tool = permitted_tool
         self.inbox = queue.Queue()
         self.next_id = 0
         self.chunks = []
@@ -131,6 +138,13 @@ class Acp:
         method = message["method"]
         if "id" in message:
             if method == "session/request_permission":
+                params = message["params"]
+                if self.permitted_tool and params["toolCall"].get("name") == self.permitted_tool:
+                    option = next((entry["optionId"] for entry in params["options"]
+                                   if entry["kind"] == "allow_once"), None)
+                    if option:
+                        self.send(id=message["id"], result={"outcome": {"outcome": "selected", "optionId": option}})
+                        return
                 self.send(id=message["id"], result={"outcome": {"outcome": "cancelled"}})
             else:
                 self.send(id=message["id"], error={"code": -32601, "message": "Unavailable in review"})
@@ -139,8 +153,8 @@ class Acp:
             return
         update = message["params"]["update"]
         kind = update.get("sessionUpdate")
-        if kind == "tool_call":
-            raise ReviewError("Gemini 尝试调用工具，本次评审已停止。")
+        if kind == "tool_call" and (not self.permitted_tool or update.get("name") != self.permitted_tool):
+            raise ReviewError(f"Gemini 尝试调用范围外工具（{update.get('name') or update.get('kind', 'unknown')}），本次评审已停止。")
         if kind == "agent_message_chunk":
             content = update.get("content", {})
             if content.get("type") == "text":
@@ -192,18 +206,18 @@ def cli_command(use_windows_proxy):
     return [str(Path(cli).expanduser().resolve()), "acp", "--sandbox"]
 
 
-def review(args, started):
+def review(args, started, *, mcp_servers=None, permitted_tool=None):
     if args.resume_session is not None and not args.resume_session.strip():
         raise ReviewError("续接会话时必须提供上一轮返回的 session_id。")
     blocks = prompt_blocks(args.prompt_file, args.image, args.role)
     command = cli_command(args.windows_proxy)
-    with tempfile.TemporaryDirectory(prefix="gemini-review-") as directory:
+    with tempfile.TemporaryDirectory(prefix="gemini-review-", ignore_cleanup_errors=True) as directory:
         with subprocess.Popen(
             command, cwd=directory, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, encoding="utf-8", errors="strict",
         ) as process:
             try:
-                acp = Acp(process, started + args.timeout)
+                acp = Acp(process, started + args.timeout, permitted_tool=permitted_tool)
                 capabilities = acp.call("initialize", protocolVersion=1, clientCapabilities={})
                 if capabilities.get("protocolVersion") != 1:
                     raise ReviewError("当前 agy 的 ACP 协议版本与此 Skill 不兼容。")
@@ -214,15 +228,16 @@ def review(args, started):
                 if session_id:
                     if "resume" not in capabilities.get("agentCapabilities", {}).get("sessionCapabilities", {}):
                         raise ReviewError("当前 agy 不支持续接会话。")
-                    session = acp.call("session/resume", sessionId=session_id, cwd=directory, mcpServers=[])
+                    session = acp.call("session/resume", sessionId=session_id, cwd=directory, mcpServers=mcp_servers or [])
                     if session.get("sessionId", session_id) != session_id:
                         raise ReviewError("Gemini 返回了不同的会话，本次未送审。")
                 else:
-                    session = acp.call("session/new", cwd=directory, mcpServers=[])
+                    session = acp.call("session/new", cwd=directory, mcpServers=mcp_servers or [])
                     session_id = session["sessionId"]
                 modes = session.get("modes", {})
-                if modes.get("currentModeId") != "plan":
-                    acp.call("session/set_mode", sessionId=session_id, modeId="plan")
+                desired_mode = "default" if permitted_tool else "plan"
+                if modes.get("currentModeId") != desired_mode:
+                    acp.call("session/set_mode", sessionId=session_id, modeId=desired_mode)
                 if session.get("models", {}).get("currentModelId") != MODEL:
                     result = acp.call("session/set_config_option", sessionId=session_id, configId="model", value=MODEL)
                     options = {item["id"]: item.get("currentValue") for item in result.get("configOptions", [])}
@@ -239,6 +254,7 @@ def review(args, started):
             finally:
                 if process.poll() is None:
                     process.kill()
+                    process.wait()
 
 
 def main():
