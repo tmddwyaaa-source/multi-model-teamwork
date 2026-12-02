@@ -74,9 +74,20 @@ def work_order(spec, arguments):
     plan = {"project": str(project), "base": config["base"], "allowed": config["allowed"],
             "directives": directives, "brief": handoff, "rules": handoff, "images": []}
     teamwork.save(attempt / "plan.json", plan)
+    teamwork.save(spec.parent / "dispatch.json", {
+        "source": "gemini_mcp", "base": config["base"], "directives": directives,
+        "status": "dispatched", "at": teamwork.now(),
+    })
     args = SimpleNamespace(project=project, round=attempt, timeout=config["timeout"],
                            worker_model=config["model"], worker_effort=config["effort"])
-    result = teamwork.build(args)
+    try:
+        result = teamwork.build(args)
+    except (teamwork.WorkflowError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        teamwork.save(spec.parent / "worker-failure.json", {
+            "status": "worker_failed", "error": str(exc), "at": teamwork.now(),
+            "timeout": isinstance(exc, subprocess.TimeoutExpired),
+        })
+        raise
     result.update(directives=directives, source="gemini_mcp")
     teamwork.save(spec.parent / "order.json", result)
     return {"status": result["status"], "files": result["files"],

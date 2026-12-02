@@ -161,6 +161,10 @@ class Acp:
                 self.chunks.append(content["text"])
 
 
+def receipt_media(images):
+    return {"channel": "acp", "image_attachments": len(images), "video": False, "audio": False}
+
+
 def prompt_blocks(prompt_path, image_paths, role="review"):
     brief = prompt_path.read_text(encoding="utf-8-sig").strip()
     if not brief:
@@ -247,7 +251,8 @@ def review(args, started, *, mcp_servers=None, permitted_tool=None):
                 reply = "".join(acp.chunks).strip()
                 if turn.get("stopReason") != "end_turn" or not reply:
                     raise ReviewError(f"Gemini 未完成评审（{turn.get('stopReason', '无结束状态')}）。")
-                result = {"reply": reply, "session_id": session_id, "resumed": bool(args.resume_session)}
+                result = {"reply": reply, "session_id": session_id, "resumed": bool(args.resume_session),
+                          "media_sent": receipt_media(args.image)}
                 if isinstance(turn.get("usage"), dict):
                     result["usage"] = turn["usage"]
                 return result

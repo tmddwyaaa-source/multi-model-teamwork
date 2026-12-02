@@ -10,7 +10,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import teamwork
 import gemini_director
-from gemini_review import Acp, ReviewError
+from gemini_review import Acp, ReviewError, prompt_blocks
 
 
 class TeamworkGateTest(unittest.TestCase):
@@ -30,9 +30,15 @@ class TeamworkGateTest(unittest.TestCase):
         self.media.write_bytes(b"fake image for a structural test")
         self.brief = root / "brief.txt"
         self.brief.write_text("Production brief", encoding="utf-8")
+        acceptance = root / "acceptance.json"
+        self.scenario = {"id": "main", "requirement": "Keep the expected view",
+                         "scenario": "Open the normal game entry",
+                         "test": [sys.executable, "-c", "pass"], "design": "image"}
+        teamwork.save(acceptance, [self.scenario])
         self.args = SimpleNamespace(project=self.project, round=root / "round",
                                     brief=self.brief, image=[self.media], allow=["view.css"],
-                                    evidence=self.brief, timeout=10)
+                                    evidence=root / "evidence.json", timeout=10, acceptance=acceptance,
+                                    command=[], item="main")
 
     def git(self, *args):
         subprocess.run(["git", *args], cwd=self.project, check=True, capture_output=True)
@@ -50,14 +56,19 @@ class TeamworkGateTest(unittest.TestCase):
         self.view.write_text("candidate", encoding="utf-8")
         self.commit("candidate")
         self.args.candidate = teamwork.head(self.project)
+        self.args.image = []
+        self.record_evidence({"main": {"observation": "Normal entry", "images": [{"path": str(self.media)}]}})
+
+    def record_evidence(self, items):
+        self.args.evidence.unlink(missing_ok=True)
+        teamwork.save(self.args.evidence, {"candidate": self.args.candidate, "items": items})
 
     def accept_design(self):
-        reply = {"verdict": "pass", "observations": "Fixture result"}
+        reply = {"items": {"main": {"verdict": "pass", "observation": "Fixture result"}}}
         with patch.object(teamwork, "call_gemini", return_value=("fictional-session", reply)):
             teamwork.review(self.args)
 
     def pass_engineering(self):
-        self.args.command = [sys.executable, "-c", "pass"]
         teamwork.engineering(self.args)
 
     def test_worker_requires_plan(self):
@@ -92,6 +103,167 @@ class TeamworkGateTest(unittest.TestCase):
             teamwork.check(self.args)
         self.accept_design()
         self.assertEqual(teamwork.check(self.args)["status"], "ready")
+
+    def test_status_reports_review_timeout_and_clears_after_retry(self):
+        self.make_candidate()
+        def timeout(args, role, prompt, images, log, session):
+            teamwork.save(log, {"status": "error", "error": "等待 Gemini 超时（session/prompt）。"})
+            raise teamwork.WorkflowError("timeout")
+        with patch.object(teamwork, "call_gemini", side_effect=timeout):
+            with self.assertRaises(teamwork.WorkflowError):
+                teamwork.review(self.args)
+        self.assertIn("Gemini 复审超时", teamwork.collaboration_status(self.args)["incidents"]["review"])
+        self.assertEqual(teamwork.collaboration_status(self.args)["design_pending"], ["main"])
+        self.accept_design()
+        result = teamwork.collaboration_status(self.args)
+        self.assertEqual(result["incidents"], {})
+        self.assertEqual(result["design_pending"], [])
+
+    def test_actual_entry_is_pinned_and_wrong_scene_blocks_release(self):
+        self.scenario.update(requirement="Play in the opening ice arena",
+                             scenario="Click Start and read first-wave arena",
+                             test=[sys.executable, "-c",
+                                   "from pathlib import Path; assert Path('view.css').read_text() == 'ice-arena'"])
+        self.args.acceptance.unlink()
+        teamwork.save(self.args.acceptance, [self.scenario])
+        self.make_candidate()
+        self.accept_design()
+        self.args.command = [sys.executable, "-c", "pass"]
+        with self.assertRaisesRegex(teamwork.WorkflowError, "固定"):
+            teamwork.engineering(self.args)
+        self.args.command = []
+        with self.assertRaisesRegex(teamwork.WorkflowError, "工程测试失败"):
+            teamwork.engineering(self.args)
+        with self.assertRaisesRegex(teamwork.WorkflowError, "main"):
+            teamwork.check(self.args)
+        self.view.write_text("ice-arena", encoding="utf-8")
+        self.commit("fix actual arena")
+        self.args.candidate = teamwork.head(self.project)
+        self.record_evidence({"main": {"observation": "First wave", "images": [{"path": str(self.media)}]}})
+        self.pass_engineering()
+        self.accept_design()
+        self.assertEqual(teamwork.check(self.args)["status"], "ready")
+
+    def test_local_pass_cannot_cover_another_required_visual_item(self):
+        self.args.acceptance.unlink()
+        teamwork.save(self.args.acceptance, [self.scenario, {
+            "id": "workshop", "requirement": "Read upgrade symbols while scrolling",
+            "scenario": "Open workshop from the lobby", "design": "frames",
+        }])
+        self.make_candidate()
+        self.pass_engineering()
+        self.accept_design()
+        with self.assertRaisesRegex(teamwork.WorkflowError, "workshop"):
+            teamwork.check(self.args)
+        self.record_evidence({
+            "main": {"observation": "Normal entry", "images": [{"path": str(self.media)}]},
+            "workshop": {"observation": "Scrolled down", "images": [{"path": str(self.media), "at_seconds": 1}]},
+        })
+        with self.assertRaisesRegex(teamwork.WorkflowError, "连续分镜"):
+            teamwork.review(self.args)
+
+    def test_audio_requirement_cannot_be_met_with_image(self):
+        self.scenario["design"] = "audio"
+        self.args.acceptance.unlink()
+        teamwork.save(self.args.acceptance, [self.scenario])
+        self.make_candidate()
+        with patch.object(teamwork, "call_gemini") as call:
+            with self.assertRaisesRegex(teamwork.WorkflowError, "原片或音轨"):
+                teamwork.review(self.args)
+            call.assert_not_called()
+
+    def test_frames_are_sent_in_order_and_reviewed_by_item(self):
+        self.scenario["design"] = "frames"
+        self.args.acceptance.unlink()
+        teamwork.save(self.args.acceptance, [self.scenario])
+        self.make_candidate()
+        second = self.media.with_name("active.png")
+        second.write_bytes(b"different frame")
+        self.record_evidence({"main": {"observation": "Open the menu then scroll", "images": [
+            {"path": self.media.name, "at_seconds": 0},
+            {"path": second.name, "at_seconds": 2},
+        ]}})
+        self.pass_engineering()
+        self.accept_design()
+        self.assertEqual(teamwork.check(self.args)["status"], "ready")
+        evidence = teamwork.latest(self.args.round / f"review-{self.args.candidate}") / "evidence.json"
+        receipt = teamwork.load(evidence)
+        media = teamwork.load(evidence.with_name("result.json"))["media_sent"]
+        self.assertEqual(media["image_attachments"], 2)
+        self.assertFalse(media["video"])
+        self.assertEqual([frame["at_seconds"] for frame in receipt["items"]["main"]["images"]], [0, 2])
+
+    def test_worker_timeout_leaves_dispatch_but_cannot_pass_design(self):
+        self.args.direct_art = "world"
+        self.args.gameplay_lock = self.brief
+        self.args.worker_timeout = 4
+        self.args.worker_model = self.args.worker_effort = None
+
+        def timeout(args, plan, folder, prompt, images):
+            config = gemini_director.server_for(args, folder, plan)
+            spec = Path(config["args"][1])
+            directives = [{"location": "menu", "change": "raise contrast", "acceptance": "readable"}]
+            with patch.object(teamwork, "build", side_effect=subprocess.TimeoutExpired("worker", 4)):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    gemini_director.work_order(spec, {"directives": directives})
+            self.assertTrue((folder / "dispatch.json").is_file())
+            self.assertTrue((folder / "worker-failure.json").is_file())
+            self.assertFalse((folder / "order.json").exists())
+            teamwork.save(folder / "gemini.raw.json", {"status": "error"})
+            raise teamwork.WorkflowError("timeout")
+
+        with patch.object(teamwork, "call_director", side_effect=timeout):
+            with self.assertRaisesRegex(teamwork.WorkflowError, "timeout"):
+                teamwork.plan(self.args)
+        self.args.reason = "Retain the intended visual direction and deliver a playable candidate"
+        takeover = teamwork.takeover(self.args)
+        self.assertEqual(takeover["status"], "codex_takeover")
+        self.assertEqual(takeover["basis"], "gemini_mcp")
+        self.assertIn("GPT 工作器超时", teamwork.collaboration_status(self.args)["incidents"]["dispatch"])
+        self.view.write_text("fallback candidate", encoding="utf-8")
+        self.commit("fallback candidate")
+        self.args.candidate = teamwork.head(self.project)
+        self.pass_engineering()
+        with self.assertRaisesRegex(teamwork.WorkflowError, "缺同版本设计"):
+            teamwork.check(self.args)
+
+    def test_first_order_timeout_blocks_takeover_until_user_direction_exists(self):
+        self.args.direct_art = "world"
+        self.args.gameplay_lock = self.brief
+        self.args.worker_timeout = 4
+        self.args.worker_model = self.args.worker_effort = None
+        self.args.reason = "Gemini timed out"
+        def timeout(args, plan, folder, prompt, images):
+            teamwork.save(folder / "gemini.raw.json", {"status": "error", "error": "等待 Gemini 超时"})
+            raise teamwork.WorkflowError("timeout")
+        with patch.object(teamwork, "call_director", side_effect=timeout):
+            with self.assertRaisesRegex(teamwork.WorkflowError, "timeout"):
+                teamwork.plan(self.args)
+        with self.assertRaisesRegex(teamwork.WorkflowError, "暂停待定美术"):
+            teamwork.takeover(self.args)
+        self.assertFalse((self.args.round / "plan.json").exists())
+        self.assertIn("Gemini 首单超时", teamwork.collaboration_status(self.args)["incidents"]["dispatch"])
+        approved = self.args.round.parent / "approved.json"
+        teamwork.save(approved, {"directives": [
+            {"location": "arena frame", "change": "keep the approved composition", "acceptance": "one focal object"},
+        ]})
+        self.args.approved_direction = approved
+        self.assertEqual(teamwork.takeover(self.args)["basis"], "user_approved")
+        plan = teamwork.plan_record(self.args)
+        self.assertEqual(plan["directives"][0]["location"], "arena frame")
+        (self.args.round / plan["takeover_basis"]["file"]).write_text("replaced", encoding="utf-8")
+        with self.assertRaisesRegex(teamwork.WorkflowError, "材料已变化"):
+            teamwork.plan_record(self.args)
+
+    def test_path_in_prompt_is_text_and_image_option_embeds_bytes(self):
+        png = b"\x89PNG\r\n\x1a\n" + b"media test bytes"
+        self.media.write_bytes(png)
+        self.brief.write_text(f"Examine {self.media}", encoding="utf-8")
+        self.assertEqual([block["type"] for block in prompt_blocks(self.brief, [])], ["text"])
+        from base64 import b64decode
+        image = prompt_blocks(self.brief, [self.media])[-1]
+        self.assertEqual(image["type"], "image")
+        self.assertEqual(b64decode(image["data"]), png)
 
     def test_gemini_dispatch_records_origin_and_locks_scope(self):
         scope = self.args.round
@@ -137,6 +309,15 @@ class TeamworkGateTest(unittest.TestCase):
         with patch.object(teamwork, "call_director", return_value=(claim, None)):
             result = teamwork.review_art_direction(self.args, plan, self.args.candidate, second, evidence, [])
         self.assertNotIn("source", result)
+        failed = self.args.round / "failed-rework"
+        failed.mkdir()
+        evidence = teamwork.snapshot(self.brief, failed, "evidence.txt")
+        teamwork.save(failed / "dispatch.json", {"directives": plan["directives"]})
+        teamwork.save(failed / "worker-failure.json", {"timeout": True})
+        with patch.object(teamwork, "call_director", return_value=({"reply": '{"verdict":"pass"}'}, None)):
+            result = teamwork.review_art_direction(self.args, plan, self.args.candidate, failed, evidence, [])
+        self.assertEqual(result["verdict"], "changes")
+        self.assertIn("GPT 工作器超时", teamwork.handoff_incident(failed, "review")["message"])
 
     def test_dispatch_permission_is_limited_to_the_named_tool(self):
         bridge = object.__new__(Acp)
