@@ -3,8 +3,7 @@ import argparse
 import json
 from pathlib import Path
 import sys
-import subprocess
-from types import SimpleNamespace
+import tempfile
 
 import teamwork
 
@@ -33,11 +32,6 @@ def server_for(args, folder, plan):
     spec = folder / "job.json"
     teamwork.save(spec, {
         "project": str(args.project), "base": plan["base"], "allowed": plan["allowed"],
-        "brief": teamwork.required_text(args.round / plan["brief"]["file"]),
-        "locked": teamwork.required_text(args.round / plan["gameplay_lock"]["file"]),
-        "model": getattr(args, "worker_model", None),
-        "effort": getattr(args, "worker_effort", None),
-        "timeout": args.worker_timeout,
     })
     return {"name": SERVER, "command": sys.executable,
             "args": [str(Path(__file__).resolve()), str(spec)], "env": []}
@@ -60,38 +54,23 @@ def work_order(spec, arguments):
     if teamwork.head(project) != config["base"]:
         raise teamwork.WorkflowError("这张工单绑定的候选已变，请由主控重新取证。")
 
-    # Exclusive claim. The launcher may start more than one MCP process for a session.
-    attempt = spec.parent / "worker"
+    receipt = spec.parent / "dispatch.json"
+    queued = {"status": "dispatched", "next": "工单已保存。主控将单独启动 GPT；当前仅结束发单。"}
+    # Claim first; publish with a rename so readers never observe a partial receipt.
+    claim = spec.parent / "dispatch-claim"
     try:
-        attempt.mkdir()
+        claim.mkdir()
     except FileExistsError as exc:
-        raise teamwork.WorkflowError("这个设计回合已经发过工单。下一轮先取新候选证据。") from exc
-    brief = attempt / "worker-brief.txt"
-    teamwork.put(brief, config["brief"] + "\n\n已锁定的玩法与工程边界\n" + config["locked"] +
-                 "\n只改画面与表现。规则、数值、输入判定和结算保持原义。")
-    # The existing worker enforces a clean base, the checkout lock, and the allowed diff.
-    handoff = {"file": brief.name, "sha256": teamwork.digest(brief)}
-    plan = {"project": str(project), "base": config["base"], "allowed": config["allowed"],
-            "directives": directives, "brief": handoff, "rules": handoff, "images": []}
-    teamwork.save(attempt / "plan.json", plan)
-    teamwork.save(spec.parent / "dispatch.json", {
+        if receipt.is_file() and teamwork.load(receipt)["directives"] == directives:
+            return queued
+        raise teamwork.WorkflowError("该回合的工单已被锁定，将继续使用第一张工单。") from exc
+    pending = claim / "pending.json"
+    teamwork.save(pending, {
         "source": "gemini_mcp", "base": config["base"], "directives": directives,
-        "status": "dispatched", "at": teamwork.now(),
+        "status": "dispatched", "execution": "separate", "at": teamwork.now(),
     })
-    args = SimpleNamespace(project=project, round=attempt, timeout=config["timeout"],
-                           worker_model=config["model"], worker_effort=config["effort"])
-    try:
-        result = teamwork.build(args)
-    except (teamwork.WorkflowError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
-        teamwork.save(spec.parent / "worker-failure.json", {
-            "status": "worker_failed", "error": str(exc), "at": teamwork.now(),
-            "timeout": isinstance(exc, subprocess.TimeoutExpired),
-        })
-        raise
-    result.update(directives=directives, source="gemini_mcp")
-    teamwork.save(spec.parent / "order.json", result)
-    return {"status": result["status"], "files": result["files"],
-            "next": "由 Codex 主控提交候选、实跑取证。收到新证据后才作审美签收。"}
+    pending.replace(receipt)
+    return queued
 
 
 def mcp_result(method, params, spec):
@@ -106,7 +85,7 @@ def mcp_result(method, params, spec):
         try:
             value = work_order(spec, params.get("arguments"))
             failed = False
-        except (teamwork.WorkflowError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        except (teamwork.WorkflowError, OSError, ValueError, KeyError) as exc:
             value = {"status": "error", "message": str(exc)}
             failed = True
         return {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=True)}],

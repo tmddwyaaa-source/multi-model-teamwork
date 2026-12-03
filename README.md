@@ -1,6 +1,8 @@
-# Multi-Model Teamwork
+# Multi-Model Teamwork v0.2.1
 
 一个用于游戏制作的 Codex Skill。Gemini 负责未定的玩法和美术设计、制作指令和复审。Codex 负责派工、实现、集成与实玩验收。适合需要多轮制作的新游戏、重大改动，以及需要两种独立判断的设计问题。
+
+[更新日志](CHANGELOG.md) · [GitHub 版本标签](https://github.com/tmddwyaaa-source/multi-model-teamwork/tags)
 
 ## 怎么协作
 
@@ -49,7 +51,7 @@ git -C "$env:USERPROFILE\.codex\skills\multi-model-teamwork" pull --ff-only
 
 需要复用开工规则和实际派工时，按[可执行制作批次](references/execution.md)在候选项目运行接入命令。它把项目规则挂到 Codex 会读取的 `AGENTS.md`，随后把 Gemini 的设计指令交给 Codex 工作器，并检查最终候选的双路验收。
 
-具体美术任务可用同一入口的「Gemini 直接派工」。Gemini 可以在明确的视觉范围发制作单与返工单，已确认玩法作为约束，Codex 负责同版本实跑验收。
+具体美术任务可用同一入口的「Gemini 直接派工」。Gemini 在明确的视觉范围发制作单与返工单，主控在工单保存后单独启动 Codex 工作器。两阶段各自计时，主控负责同版本实跑验收。
 
 ## 可选模板
 

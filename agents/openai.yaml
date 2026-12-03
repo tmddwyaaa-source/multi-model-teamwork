@@ -1,4 +1,4 @@
 interface:
-  display_name: "Multi-Model Teamwork"
+  display_name: "Multi-Model Teamwork v0.2.1"
   short_description: "Gemini 主导游戏设计和复审，Codex 派工、实现和实玩验收"
   default_prompt: "使用 $multi-model-teamwork 推进这个游戏任务。按设计是否已定选择流程，需要时让 Gemini 和 Codex 独立提案，再推进制作和实玩验收。"

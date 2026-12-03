@@ -3,6 +3,7 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import re
@@ -12,7 +13,7 @@ import sys
 import tempfile
 import time
 
-from gemini_review import MODEL, ReviewError, receipt_media, review as gemini_review
+from gemini_review import MODEL, WORKER_ENV, ReviewError, receipt_media, review as gemini_review
 
 
 BRIDGE = Path(__file__).with_name("gemini_review.py")
@@ -32,6 +33,27 @@ PROJECT_RULE = f"""{BEGIN}
 
 class WorkflowError(Exception):
     pass
+
+
+class WorkerProcessError(WorkflowError):
+    def __init__(self, log, returncode):
+        super().__init__(f"Codex 工作器失败，见 {log}")
+        self.returncode = returncode
+        self.code = "worker_failed"
+        with log.open(encoding="utf-8", errors="replace") as events:
+            for line in events:
+                if not line.lstrip().startswith("{"):
+                    continue
+                try:
+                    event = json.loads(line)
+                    if event.get("type") != "turn.failed":
+                        continue
+                    details = json.loads(event["error"]["message"])
+                    code = details["error"]["code"]
+                    if isinstance(code, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", code):
+                        self.code = code
+                except (ValueError, AttributeError, KeyError, TypeError):
+                    continue
 
 
 def emit(data):
@@ -153,7 +175,7 @@ def plan_record(args, filename="plan.json"):
     if Path(plan["project"]) != args.project:
         raise WorkflowError("这份制作指令属于另一个项目目录。")
     materials = [plan["brief"], plan["rules"], *plan["images"]]
-    materials.extend(plan[key] for key in ("gameplay_lock", "frontend", "takeover_basis") if key in plan)
+    materials.extend(plan[key] for key in ("gameplay_lock", "frontend", "takeover_basis", "dispatch") if key in plan)
     if "acceptance" in plan:
         materials.append(plan["acceptance"])
     for item in materials:
@@ -238,21 +260,26 @@ def call_director(args, plan, folder, prompt, images, session=None):
     from gemini_director import ACP_TOOL, server_for
 
     server = server_for(args, folder, plan)
+    receipt = folder / "dispatch.json"
     request = SimpleNamespace(prompt_file=prompt, image=images, role="art-dispatch",
                               windows_proxy=args.windows_proxy, resume_session=session,
-                              timeout=args.timeout + args.worker_timeout)
+                              timeout=args.timeout)
     emit({"status": "calling", "model": MODEL, "role": "art-dispatch",
           "images": len(images), "frontend_skill": "frontend" in plan})
     start = time.monotonic()
     try:
-        response = gemini_review(request, start, mcp_servers=[server], permitted_tool=ACP_TOOL)
+        response = gemini_review(request, start, mcp_servers=[server], permitted_tool=ACP_TOOL,
+                                 dispatch_receipt=receipt)
     except (ReviewError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
-        save(folder / "gemini.raw.json", {"status": "error", "error": str(exc)})
-        raise WorkflowError(f"Gemini 美术指挥回合未完整返回，查看 {folder}") from exc
+        response = {"status": "error", "error": str(exc)}
+        if not receipt.is_file():
+            save(folder / "gemini.raw.json", {**response, "seconds": round(time.monotonic() - start, 1)})
+            raise WorkflowError(f"Gemini 美术指挥回合未完整返回，查看 {folder}") from exc
+    response["seconds"] = round(time.monotonic() - start, 1)
     save(folder / "gemini.raw.json", response)
-    emit({"status": "received", "model": MODEL, "seconds": round(time.monotonic() - start, 1),
-          "resumed": response["resumed"], "media_sent": receipt_media(images)})
-    receipt = folder / "order.json"
+    emit({"status": "dispatched" if receipt.is_file() else "received", "model": MODEL,
+          "seconds": response["seconds"], "resumed": response.get("resumed"),
+          "media_sent": response.get("media_sent")})
     return response, load(receipt) if receipt.is_file() else None
 
 
@@ -278,24 +305,42 @@ def start_art_direction(args, plan):
         "\n\n本轮已授权美术范围：" + ", ".join(plan["allowed"]) +
         "\n确认素材足以做具体决定后，直接调用 dispatch_codex 发第一张美术工单。"
         "工单包含位置、改法和通过条件。除 dispatch_codex 外不要调用任何工具。若素材不足或者需要改动已锁定规则，说明要补什么，暂停派工。"
-        "收到工作器回执后，只汇报开工或失败，留待同版本截图复审。")
+        "工单存档即结束这一阶段。Codex 主控另行启动工作器。")
     response, order = call_director(args, plan, folder, prompt,
         [args.round / item["file"] for item in plan["images"]])
     if order is None:
         raise WorkflowError(f"Gemini 没有完成派工。查看 {folder / 'gemini.raw.json'}")
+    save_dispatch_plan(args, plan, folder, response)
+    return {"status": "work_order_ready", "base": plan["base"],
+            "source": order["source"], "directives": order["directives"]}
+
+
+def save_dispatch_plan(args, plan, folder, response):
     if head(args.project) != plan["base"]:
         raise WorkflowError("首张工单完成时基线提交已经变化。")
-    plan.update(session=response["session_id"], directives=order["directives"], received_at=now())
+    receipt = folder / "dispatch.json"
+    order = queued_order(folder, plan["base"])
+    plan.update(session=response.get("session_id"), directives=order["directives"], received_at=now(),
+                dispatch={"file": receipt.relative_to(args.round).as_posix(), "sha256": digest(receipt)})
     save(args.round / "plan.json", plan)
-    save(args.round / "build.json", {
-         "base": plan["base"], "finished_at": now(), "source": order["source"]})
-    return {"status": "build_returned", "base": plan["base"],
-            "source": order["source"], "files": order["files"]}
 
 
 def takeover(args):
-    if (args.round / "plan.json").exists():
-        raise WorkflowError("本轮已有正式计划，接手前先查看工作区和已有回执。")
+    if (args.round / "plan.json").is_file():
+        plan = plan_record(args)
+        if not direct_order_available(args, plan):
+            raise WorkflowError("本轮已有正式计划，接手前先核对已有回执。")
+        folder = dispatch_folder(args, plan)
+        if not (folder / "worker-start.json").is_file() or (folder / "order.json").is_file():
+            raise WorkflowError("请先执行工单，已有正常回执时直接核对候选。")
+        if worker_lock(args.project).exists():
+            raise WorkflowError("工作器仍有锁，请确认它停止并检查工作区后再接手。")
+        if not args.reason.strip():
+            raise WorkflowError("请记录接手原因。")
+        order = queued_order(folder, head(args.project))
+        save(folder / "takeover.json", {"source": "codex_takeover", "basis": order["source"], "base": order["base"],
+                                       "reason": args.reason.strip(), "at": now()})
+        return {"status": "codex_takeover", "basis": order["source"], "directives": order["directives"]}
     plan = plan_record(args, "draft-plan.json")
     if head(args.project) != plan["base"]:
         raise WorkflowError("请在提交候选之前记录接手，基线提交必须一致。")
@@ -331,9 +376,6 @@ def takeover(args):
 
 
 def review_art_direction(args, plan, revision, folder, evidence, images, instructions=""):
-    args.worker_model = plan.get("worker_model")
-    args.worker_effort = plan.get("worker_effort")
-    args.worker_timeout = plan["worker_timeout"]
     prompt = folder / "review-request.txt"
     put(prompt, director_context(args, plan) + "\n\n候选提交 " + revision +
         "\n最初的制作判断\n" + json.dumps(plan["directives"], ensure_ascii=False) +
@@ -345,8 +387,7 @@ def review_art_direction(args, plan, revision, folder, evidence, images, instruc
         [folder / item["file"] for item in images], plan.get("session"))
     dispatch = folder / "dispatch.json"
     if order or dispatch.is_file():
-        # The inspected commit has already been superseded. Even a pass in the prose is stale.
-        return {"verdict": "changes", "observations": "Gemini 已发返工单，候选须重新实测与复审。",
+        return {"verdict": "changes", "observations": "Gemini 已发返工单。主控运行 build，随后重新取证。",
                 "source": "gemini_mcp", "directives": (order or load(dispatch))["directives"]}
     content = response["reply"].strip()
     fenced = re.fullmatch(r"\x60{3}(?:json)?\s*(.*?)\s*\x60{3}", content, re.S)
@@ -424,9 +465,69 @@ def worker_lock(project):
     ).strip())
 
 
+def dispatch_folder(args, plan):
+    revision = head(args.project)
+    if revision == plan["base"]:
+        return (args.round / plan["dispatch"]["file"]).parent
+    return latest(args.round / f"review-{revision}")
+
+
+def direct_order_available(args, plan):
+    return plan.get("dispatch") or (plan.get("direct_art") and head(args.project) != plan["base"])
+
+
+def queued_order(folder, revision):
+    order = load(folder / "dispatch.json")
+    if order.get("base") != revision or order.get("source") != "gemini_mcp":
+        raise WorkflowError("工作器必须从工单记录的候选启动。")
+    return order
+
+
+def run_dispatched_worker(args, plan):
+    folder = dispatch_folder(args, plan)
+    order = queued_order(folder, head(args.project))
+    if order.get("execution") != "separate":
+        raise WorkflowError("旧版工单需要先查看已有工作器回执和实际差异。")
+    if any((folder / name).exists() for name in ("worker-start.json", "order.json", "takeover.json")):
+        raise WorkflowError("这张工单已执行过。请检查回执和工作区，避免重复执行。")
+    require_clean(args.project)
+    limit = plan["worker_timeout"]
+    args.worker_model = args.worker_model or plan.get("worker_model")
+    args.worker_effort = args.worker_effort or plan.get("worker_effort")
+    save(folder / "worker-start.json", {"base": order["base"], "timeout": limit,
+                                      "model": args.worker_model, "at": now()})
+    emit({"status": "worker_running", "actor": "codex", "timeout": limit, "model": args.worker_model})
+    start = time.monotonic()
+    try:
+        result = run_worker(args, {**plan, "base": order["base"], "directives": order["directives"]},
+                            folder=folder, timeout=limit)
+    except (WorkflowError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        timed_out = isinstance(exc, subprocess.TimeoutExpired)
+        code = "worker_timeout" if timed_out else getattr(exc, "code", "worker_failed")
+        save(folder / "worker-failure.json", {"status": "worker_failed", "error": str(exc), "at": now(),
+             "timeout": timed_out, "seconds": round(time.monotonic() - start, 1), "code": code,
+             "model": args.worker_model, "exit_code": getattr(exc, "returncode", None)})
+        if timed_out:
+            raise WorkflowError("GPT 工作器超时。") from exc
+        raise WorkflowError(f"GPT 工作器失败（{code}），查看 {folder}。") from exc
+    result.update(source=order["source"], base=order["base"], model=args.worker_model,
+                  seconds=round(time.monotonic() - start, 1))
+    save(folder / "order.json", result)
+    return result
+
+
 def build(args):
+    if not (args.round / "plan.json").exists() and (args.round / "draft-plan.json").is_file():
+        draft = plan_record(args, "draft-plan.json")
+        folder = latest(args.round / "design-dispatch")
+        order = queued_order(folder, draft["base"])
+        if order.get("execution") != "separate":
+            raise WorkflowError("旧工单请检查工作区后走接手流程。")
+        raw = folder / "gemini.raw.json"
+        save_dispatch_plan(args, draft, folder, load(raw) if raw.is_file() else {})
     plan = plan_record(args)
-    if plan.get("source") == "codex_takeover":
+    separate = direct_order_available(args, plan)
+    if plan.get("source") == "codex_takeover" and not separate:
         raise WorkflowError("本轮已记为主控接手，直接检查候选改动并取证。")
     lock = worker_lock(args.project)
     try:
@@ -434,12 +535,14 @@ def build(args):
     except FileExistsError as exc:
         raise WorkflowError("该候选目录已有工作器锁。退出异常时，先确认旧工作器已停止再检查该锁。") from exc
     try:
+        if separate:
+            return run_dispatched_worker(args, plan)
         return run_worker(args, plan)
     finally:
         lock.unlink()
 
 
-def run_worker(args, plan):
+def run_worker(args, plan, *, folder=None, timeout=None):
     require_clean(args.project)
     if head(args.project) != plan["base"]:
         raise WorkflowError("工作器必须从已评审的基线开工。")
@@ -447,29 +550,36 @@ def run_worker(args, plan):
     if not executable:
         raise WorkflowError("找不到已登录的 Codex CLI。")
     task = (
-        "工作器任务。只实现下列具体指令。主控负责调度、审查、提交和发布。"
-        "保留锁定约束，完成仓库内轻量自测后交回实际改动和结果。浏览器、线上和最终证据由主控验证。\n\n"
-        + required_text(args.round / plan["brief"]["file"]) + "\n\n"
-        + "允许修改的文件或目录\n" + "\n".join(plan["allowed"]) + "\n\n"
-        + "Gemini 制作指令\n" + json.dumps(plan["directives"], ensure_ascii=False, indent=2)
+        "工作器任务（执行者工单），已由主控派发。现在直接查看允许文件、实施下列改动、做最小自测、交回。"
+        "无需读取或运行 multi-model-teamwork，不要再调用 Gemini、创建批次、安排其他工作器或重复设计。"
+        "项目约定照常生效。主控负责调度、整体验收、提交和发布。\n\n"
+        "允许修改的文件或目录\n" + "\n".join(plan["allowed"]) + "\n\n"
+        "已确认的制作指令\n" + json.dumps(plan["directives"], ensure_ascii=False, indent=2) + "\n\n"
+        "项目背景（供实施参考）\n" + required_text(args.round / plan["brief"]["file"])
     )
-    if (args.round / "build.json").exists():
+    if "gameplay_lock" in plan:
+        task += ("\n\n已锁定的玩法与工程边界\n"
+                 + required_text(args.round / plan["gameplay_lock"]["file"])
+                 + "\n只改画面与表现，保留规则、数值、输入判定和结算。")
+    if folder is None and (args.round / "build.json").exists():
         raise WorkflowError("本轮工作器已交回。主控可在复审后继续修订候选。")
-    attempt = new_attempt(args.round / "build")
+    attempt = new_attempt((folder or args.round) / "build")
     put(attempt / "worker-task.txt", task)
     command = [executable, "exec", "--ephemeral", "--json", "--sandbox", "workspace-write"]
     if args.worker_model:
         command.extend(["--model", args.worker_model])
     if args.worker_effort:
         command.extend(["--config", f'model_reasoning_effort="{args.worker_effort}"'])
-    with (attempt / "worker-events.jsonl").open("xb") as log:
+    events = attempt / "worker-events.jsonl"
+    with events.open("xb") as log:
         result = subprocess.run(
             [*command, "-"],
             cwd=args.project, input=task.encode("utf-8"), stdout=log, stderr=subprocess.STDOUT,
-            timeout=args.timeout,
+            timeout=args.timeout if timeout is None else timeout,
+            env={**os.environ, WORKER_ENV: "1"},
         )
     if result.returncode:
-        raise WorkflowError(f"Codex 工作器失败，见 {attempt / 'worker-events.jsonl'}")
+        raise WorkerProcessError(events, result.returncode)
     if head(args.project) != plan["base"]:
         raise WorkflowError("工作器改变了提交。主控需检查该工作目录。")
     names = changes(args.project, plan["base"]) + run_git(
@@ -478,7 +588,8 @@ def run_worker(args, plan):
     verify_paths(names, plan["allowed"])
     if not any(names):
         raise WorkflowError("工作器没有交回文件改动。")
-    save(args.round / "build.json", {"base": plan["base"], "finished_at": now()})
+    if folder is None:
+        save(args.round / "build.json", {"base": plan["base"], "finished_at": now()})
     return {"status": "build_returned", "files": sorted(set(filter(None, names)))}
 
 
@@ -487,6 +598,13 @@ def candidate(args):
     if plan.get("source") == "codex_takeover":
         if not plan.get("takeover_basis"):
             raise WorkflowError("旧接手回执缺已确认的视觉依据，请重新派工。")
+    elif plan.get("dispatch"):
+        folder = (args.round / plan["dispatch"]["file"]).parent
+        receipt = folder / "order.json"
+        if not receipt.is_file():
+            receipt = folder / "takeover.json"
+        if not receipt.is_file() or load(receipt)["base"] != plan["base"]:
+            raise WorkflowError("首单还没有执行或接手回执。")
     else:
         build_receipt = load(args.round / "build.json")
         if build_receipt["base"] != plan["base"]:
@@ -516,21 +634,30 @@ def latest(directory):
 def handoff_incident(folder, stage):
     worker_failure = folder / "worker-failure.json"
     failed = load(worker_failure) if worker_failure.is_file() else None
-    dispatched = (folder / "dispatch.json").is_file()
+    receipt = folder / "dispatch.json"
+    dispatched = receipt.is_file()
+    separate = dispatched and load(receipt).get("execution") == "separate"
     returned = (folder / "order.json").is_file()
     raw = next((path for path in (folder / "gemini.raw.json", folder / "gemini-review.raw.json")
                 if path.is_file()), None)
-    if failed or (dispatched and not returned):
+    if failed or (dispatched and not returned and not separate):
         timed_out = failed and (failed.get("timeout") or "timed out" in failed.get("error", ""))
-        detail = "GPT 工作器超时" if timed_out else "Gemini 已发工单，GPT 工作器尚未交回"
+        if timed_out:
+            detail = "GPT 工作器超时"
+        elif failed:
+            detail = f"GPT 工作器失败（{failed.get('code', 'worker_failed')}）"
+        else:
+            detail = "Gemini 已发工单，GPT 工作器尚未交回"
     elif raw and not (folder / "result.json").is_file():
         report = load(raw)
-        label = ("派工回合" if returned else "首单") if stage == "dispatch" else "复审"
+        label = ("派工回合" if dispatched else "首单") if stage == "dispatch" else "复审"
         if report.get("status") == "error":
             failure = "超时" if "超时" in report.get("error", "") else "失败"
             detail = f"Gemini {label}{failure}"
             if returned:
                 detail += "，GPT 工作器已交回"
+            elif separate:
+                detail += "，工单已保存"
         elif stage == "review":
             detail = "Gemini 已回复，当前候选缺有效复审回执"
         elif not dispatched:
@@ -542,12 +669,40 @@ def handoff_incident(folder, stage):
     return {"stage": stage, "message": f"⚠️ Gemini 协作异常｜{detail}"}
 
 
+def order_progress(folder, active):
+    if not (folder / "dispatch.json").is_file():
+        return None
+    for name, state, actor in (
+        ("takeover.json", "taken_over", "codex"),
+        ("order.json", "returned", "codex"),
+        ("worker-failure.json", "failed", "codex"),
+        ("worker-start.json", "running" if active else "interrupted", "codex"),
+        ("dispatch.json", "dispatched", "gemini"),
+    ):
+        path = folder / name
+        if path.is_file():
+            record = load(path)
+            progress = {"state": state, "actor": actor, "seconds": record.get("seconds")}
+            if "model" in record:
+                progress["model"] = record["model"]
+            if state == "taken_over":
+                progress["basis"] = record.get("basis")
+            if state == "failed":
+                progress["code"] = record.get("code") or ("worker_timeout" if record.get("timeout") else "worker_failed")
+            return progress
+
+
 def collaboration_status(args):
     if not args.round.is_dir():
         raise WorkflowError("找不到本轮回执目录。")
     revision = head(args.project)
     incidents = {}
     review_items = {}
+    orders = {}
+    try:
+        active = read(worker_lock(args.project)).strip() == str(args.round)
+    except FileNotFoundError:
+        active = False
     for stage, directory in (("dispatch", args.round / "design-dispatch"),
                              ("review", args.round / f"review-{revision}")):
         try:
@@ -557,10 +712,22 @@ def collaboration_status(args):
         incident = handoff_incident(attempt, stage)
         if incident:
             incidents[stage] = incident["message"]
+        progress = order_progress(attempt, active)
+        if progress:
+            orders[stage] = progress
         if stage == "review" and (attempt / "result.json").is_file():
             record = load(attempt / "result.json")
             if record.get("candidate") == revision:
                 review_items = record.get("items", {})
+    # Retain a rework incident that required takeover even after committing the next candidate.
+    for receipt in sorted(args.round.glob("review-*/*/takeover.json"),
+                          key=lambda path: path.parent.name, reverse=True):
+        if receipt.parent.parent.name != f"review-{revision}":
+            incident = handoff_incident(receipt.parent, "review")
+            if incident:
+                incidents["rework"] = incident["message"]
+            orders["rework"] = order_progress(receipt.parent, False)
+            break
     plan_path = args.round / "plan.json"
     ordinary_plan = args.round / "gemini-plan.raw.json"
     if not plan_path.is_file() and "dispatch" not in incidents and ordinary_plan.is_file():
@@ -574,7 +741,7 @@ def collaboration_status(args):
     pending = [item for item, row in round_acceptance(args, plan).items()
                if row.get("design") and review_items.get(item, {}).get("verdict") != "pass"]
     return {"status": "collaboration_status", "candidate": revision,
-            "incidents": incidents, "takeover_basis": origin, "design_pending": pending}
+            "incidents": incidents, "orders": orders, "takeover_basis": origin, "design_pending": pending}
 
 
 def engineering(args):
@@ -687,7 +854,10 @@ def review(args):
     plan, revision = candidate(args)
     if args.candidate != revision:
         raise WorkflowError("证据对应的提交与当前候选不同，请重新取证。")
-    folder = new_attempt(args.round / f"review-{revision}")
+    review_root = args.round / f"review-{revision}"
+    if review_root.is_dir() and any((attempt / "dispatch.json").is_file() for attempt in review_root.iterdir()):
+        raise WorkflowError("当前候选已有返工单。按单执行或有据接手，提交新候选后再复审。")
+    folder = new_attempt(review_root)
     rows = {item: row for item, row in round_acceptance(args, plan).items() if row.get("design")}
     instructions = ""
     if "acceptance" in plan:
@@ -698,7 +868,8 @@ def review(args):
             acceptance_prompt({item: rows[item] for item in reviewed}) +
             '\n仅返回 JSON {"items":{"验收ID":{"verdict":"pass|changes|insufficient",'
             '"observation":"对应附件中实际看到的现象"}}}。'
-            "图片按证据 JSON 中列出的全局编号发送。每项仅对所见证据判断，证据不足用 insufficient。")
+            "图片按证据 JSON 中列出的全局编号发送。每项至少写一个简报未预先描述、可在附件中核对的视觉细节。"
+            "每项仅对所见证据判断，证据不足用 insufficient。")
     else:
         evidence = snapshot(args.evidence, folder, "evidence.txt")
         images = [snapshot(img, folder, f"candidate-{i}{img.suffix.lower()}")
@@ -814,6 +985,8 @@ def main():
     commands.add_parser("status").set_defaults(func=collaboration_status)
     args = parser.parse_args()
     try:
+        if os.getenv(WORKER_ENV) == "1":
+            raise WorkflowError("当前是已派单的执行者。按收到的工单直接实现，主控负责协作命令。")
         args.project = project_root(args.project)
         if args.action != "install":
             if args.round is None:

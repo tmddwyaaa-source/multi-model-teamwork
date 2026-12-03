@@ -89,6 +89,9 @@ class ReviewError(Exception):
     pass
 
 
+WORKER_ENV = "MULTI_MODEL_TEAMWORK_WORKER"
+
+
 class Acp:
     def __init__(self, process, deadline, *, permitted_tool=None):
         self.process = process
@@ -112,15 +115,20 @@ class Acp:
         self.process.stdin.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
         self.process.stdin.flush()
 
-    def call(self, method, **params):
+    def call(self, method, *, stop_at_receipt=None, **params):
         self.next_id += 1
         request_id = self.next_id
         self.send(id=request_id, method=method, params=params)
         while True:
+            if stop_at_receipt and stop_at_receipt.is_file():
+                return {"dispatch_saved": True}
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise ReviewError(f"等待 Gemini 超时（{method}）。")
             try:
-                message = self.inbox.get(timeout=max(0, self.deadline - time.monotonic()))
+                message = self.inbox.get(timeout=min(remaining, 0.2) if stop_at_receipt else remaining)
             except queue.Empty:
-                raise ReviewError(f"等待 Gemini 超时（{method}）。") from None
+                continue
             if message is None or isinstance(message, Exception):
                 raise ReviewError(f"Gemini CLI 提前结束或返回无效消息（{method}）。请先用 agy 检查登录和网络。")
             if message.get("method"):
@@ -210,7 +218,9 @@ def cli_command(use_windows_proxy):
     return [str(Path(cli).expanduser().resolve()), "acp", "--sandbox"]
 
 
-def review(args, started, *, mcp_servers=None, permitted_tool=None):
+def review(args, started, *, mcp_servers=None, permitted_tool=None, dispatch_receipt=None):
+    if os.getenv(WORKER_ENV) == "1":
+        raise ReviewError("当前是已派单的执行者。Gemini 调用由主控负责。")
     if args.resume_session is not None and not args.resume_session.strip():
         raise ReviewError("续接会话时必须提供上一轮返回的 session_id。")
     blocks = prompt_blocks(args.prompt_file, args.image, args.role)
@@ -247,7 +257,11 @@ def review(args, started, *, mcp_servers=None, permitted_tool=None):
                     options = {item["id"]: item.get("currentValue") for item in result.get("configOptions", [])}
                     if options.get("model") != "gemini-4-neon" or options.get("thought_level") != "high":
                         raise ReviewError("未能确认 Gemini 4 Neon High 已选中。")
-                turn = acp.call("session/prompt", sessionId=session_id, prompt=blocks)
+                turn = acp.call("session/prompt", sessionId=session_id, prompt=blocks,
+                                stop_at_receipt=dispatch_receipt)
+                if turn.get("dispatch_saved"):
+                    return {"dispatch_saved": True, "resumed": bool(args.resume_session),
+                            "media_sent": receipt_media(args.image)}
                 reply = "".join(acp.chunks).strip()
                 if turn.get("stopReason") != "end_turn" or not reply:
                     raise ReviewError(f"Gemini 未完成评审（{turn.get('stopReason', '无结束状态')}）。")

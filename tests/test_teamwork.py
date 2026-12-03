@@ -1,9 +1,11 @@
 from pathlib import Path
+import queue
 import subprocess
 import hashlib
 import sys
 import tempfile
 from types import SimpleNamespace
+import time
 import unittest
 from unittest.mock import patch
 
@@ -38,7 +40,7 @@ class TeamworkGateTest(unittest.TestCase):
         self.args = SimpleNamespace(project=self.project, round=root / "round",
                                     brief=self.brief, image=[self.media], allow=["view.css"],
                                     evidence=root / "evidence.json", timeout=10, acceptance=acceptance,
-                                    command=[], item="main")
+                                    command=[], item="main", windows_proxy=False)
 
     def git(self, *args):
         subprocess.run(["git", *args], cwd=self.project, check=True, capture_output=True)
@@ -199,22 +201,24 @@ class TeamworkGateTest(unittest.TestCase):
         self.args.worker_timeout = 4
         self.args.worker_model = self.args.worker_effort = None
 
-        def timeout(args, plan, folder, prompt, images):
-            config = gemini_director.server_for(args, folder, plan)
-            spec = Path(config["args"][1])
+        def dispatch_then_disconnect(request, started, *, mcp_servers, permitted_tool, dispatch_receipt):
+            self.assertEqual(request.timeout, self.args.timeout)
+            spec = Path(mcp_servers[0]["args"][1])
             directives = [{"location": "menu", "change": "raise contrast", "acceptance": "readable"}]
-            with patch.object(teamwork, "build", side_effect=subprocess.TimeoutExpired("worker", 4)):
-                with self.assertRaises(subprocess.TimeoutExpired):
-                    gemini_director.work_order(spec, {"directives": directives})
-            self.assertTrue((folder / "dispatch.json").is_file())
-            self.assertTrue((folder / "worker-failure.json").is_file())
-            self.assertFalse((folder / "order.json").exists())
-            teamwork.save(folder / "gemini.raw.json", {"status": "error"})
-            raise teamwork.WorkflowError("timeout")
+            self.assertEqual(gemini_director.work_order(spec, {"directives": directives})["status"], "dispatched")
+            self.assertTrue(dispatch_receipt.is_file())
+            raise ReviewError("等待 Gemini 超时")
 
-        with patch.object(teamwork, "call_director", side_effect=timeout):
-            with self.assertRaisesRegex(teamwork.WorkflowError, "timeout"):
-                teamwork.plan(self.args)
+        with patch.object(teamwork, "gemini_review", side_effect=dispatch_then_disconnect):
+            self.assertEqual(teamwork.plan(self.args)["status"], "work_order_ready")
+        self.assertEqual(teamwork.collaboration_status(self.args)["orders"]["dispatch"]["state"], "dispatched")
+        with patch.object(teamwork, "run_worker", side_effect=subprocess.TimeoutExpired("worker", 4)) as worker:
+            with self.assertRaisesRegex(teamwork.WorkflowError, "GPT 工作器超时"):
+                teamwork.build(self.args)
+            self.assertEqual(worker.call_args.kwargs["timeout"], 4)
+            with self.assertRaisesRegex(teamwork.WorkflowError, "避免重复"):
+                teamwork.build(self.args)
+            worker.assert_called_once()
         self.args.reason = "Retain the intended visual direction and deliver a playable candidate"
         takeover = teamwork.takeover(self.args)
         self.assertEqual(takeover["status"], "codex_takeover")
@@ -265,6 +269,22 @@ class TeamworkGateTest(unittest.TestCase):
         self.assertEqual(image["type"], "image")
         self.assertEqual(b64decode(image["data"]), png)
 
+    def test_worker_cli_error_keeps_provider_code(self):
+        events = self.args.round.parent / "worker-events.jsonl"
+        error = {"error": {"code": "model_not_found"}}
+        event = {"type": "turn.failed", "error": {"message": teamwork.json.dumps(error)}}
+        teamwork.put(events, "unstructured log\n" + teamwork.json.dumps(event))
+        failure = teamwork.WorkerProcessError(events, 1)
+        self.assertEqual((failure.returncode, failure.code), (1, "model_not_found"))
+
+    def test_worker_cannot_reenter_coordination_cli(self):
+        with patch.dict(teamwork.os.environ, {teamwork.WORKER_ENV: "1"}), patch.object(
+            sys, "argv", ["teamwork.py", "plan", "--brief", "unused", "--acceptance", "unused",
+                          "--image", "unused", "--allow", "view.css"]
+        ), patch.object(teamwork, "emit") as emit:
+            self.assertEqual(teamwork.main(), 1)
+        self.assertIn("已派单的执行者", emit.call_args.args[0]["error"])
+
     def test_gemini_dispatch_records_origin_and_locks_scope(self):
         scope = self.args.round
         scope.mkdir()
@@ -274,19 +294,36 @@ class TeamworkGateTest(unittest.TestCase):
             "brief": "Visual brief", "locked": "Locked scoring", "model": None, "effort": None, "timeout": 4,
         })
         title = {"location": "比分牌", "change": "收窄标牌", "acceptance": "分数可读"}
-        def build(worker):
-            plan = teamwork.plan_record(worker)
-            self.assertEqual(plan["allowed"], ["view.css"])
-            self.assertEqual(plan["directives"], [title])
-            self.assertIn("Locked scoring", teamwork.read(worker.round / "worker-brief.txt"))
-            return {"status": "build_returned", "files": ["view.css"]}
-        with patch.object(teamwork, "build", side_effect=build) as launch:
+        with patch.object(teamwork, "build") as launch:
             result = gemini_director.work_order(spec, {"directives": [title]})
-            self.assertEqual(result["status"], "build_returned")
-            self.assertEqual(teamwork.load(scope / "order.json")["source"], "gemini_mcp")
+            self.assertEqual(result["status"], "dispatched")
+            self.assertEqual(teamwork.load(scope / "dispatch.json")["source"], "gemini_mcp")
+            self.assertEqual(gemini_director.work_order(spec, {"directives": [title]}), result)
             with self.assertRaises(teamwork.WorkflowError):
-                gemini_director.work_order(spec, {"directives": [title]})
-            launch.assert_called_once()
+                gemini_director.work_order(spec, {"directives": [{**title, "change": "different order"}]})
+            launch.assert_not_called()
+
+    def test_build_recovers_durable_order_before_plan_result_and_runs_once(self):
+        self.args.direct_art = "world"
+        self.args.gameplay_lock = self.brief
+        self.args.worker_timeout = 4
+        self.args.worker_model = self.args.worker_effort = None
+        def interrupted(args, plan, folder, prompt, images):
+            spec = Path(gemini_director.server_for(args, folder, plan)["args"][1])
+            gemini_director.work_order(spec, {"directives": [
+                {"location": "lobby", "change": "increase contrast", "acceptance": "title is readable"}
+            ]})
+            raise KeyboardInterrupt
+        with patch.object(teamwork, "call_director", side_effect=interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                teamwork.plan(self.args)
+        self.assertFalse((self.args.round / "plan.json").exists())
+        with patch.object(teamwork, "run_worker", return_value={"status": "build_returned", "files": ["view.css"]}) as worker:
+            self.assertEqual(teamwork.build(self.args)["status"], "build_returned")
+            with self.assertRaisesRegex(teamwork.WorkflowError, "避免重复"):
+                teamwork.build(self.args)
+            worker.assert_called_once()
+        self.assertEqual(teamwork.collaboration_status(self.args)["orders"]["dispatch"]["state"], "returned")
 
     def test_rework_invalidates_a_pass_in_the_same_gemini_reply(self):
         self.make_candidate()
@@ -319,6 +356,36 @@ class TeamworkGateTest(unittest.TestCase):
         self.assertEqual(result["verdict"], "changes")
         self.assertIn("GPT 工作器超时", teamwork.handoff_incident(failed, "review")["message"])
 
+    def test_rework_queues_before_build_and_keeps_takeover_after_new_commit(self):
+        self.make_candidate()
+        plan_path = self.args.round / "plan.json"
+        plan = teamwork.load(plan_path)
+        plan_path.unlink()
+        teamwork.save(plan_path, {**plan, "direct_art": "world", "worker_timeout": 3,
+                                  "gameplay_lock": plan["brief"]})
+        self.args.worker_effort = self.args.worker_model = None
+        directive = {"location": "HUD", "change": "restore spacing", "acceptance": "clear spacing"}
+        def request(args, scoped, folder, prompt, images, session):
+            spec = Path(gemini_director.server_for(args, folder, scoped)["args"][1])
+            gemini_director.work_order(spec, {"directives": [directive]})
+            return {}, teamwork.load(folder / "dispatch.json")
+        with patch.object(teamwork, "call_director", side_effect=request):
+            self.assertEqual(teamwork.review(self.args)["status"], "design_changes")
+        self.assertEqual(teamwork.collaboration_status(self.args)["orders"]["review"]["state"], "dispatched")
+        with self.assertRaisesRegex(teamwork.WorkflowError, "已有返工单"):
+            teamwork.review(self.args)
+        with patch.object(teamwork, "run_worker", side_effect=subprocess.TimeoutExpired("codex", 3)) as worker:
+            with self.assertRaisesRegex(teamwork.WorkflowError, "GPT 工作器超时"):
+                teamwork.build(self.args)
+            self.assertEqual(worker.call_args.args[1]["base"], self.args.candidate)
+        self.args.reason = "Finish the same rework"
+        teamwork.takeover(self.args)
+        self.view.write_text("reworked", encoding="utf-8")
+        self.commit("Rework")
+        status = teamwork.collaboration_status(self.args)
+        self.assertEqual(status["orders"]["rework"]["basis"], "gemini_mcp")
+        self.assertIn("GPT 工作器超时", status["incidents"]["rework"])
+
     def test_dispatch_permission_is_limited_to_the_named_tool(self):
         bridge = object.__new__(Acp)
         bridge.permitted_tool = gemini_director.ACP_TOOL
@@ -332,6 +399,15 @@ class TeamworkGateTest(unittest.TestCase):
             with self.assertRaises(ReviewError):
                 bridge.handle_agent_message(request)
             self.assertEqual(send.call_args.kwargs["result"]["outcome"]["outcome"], "cancelled")
+
+    def test_acp_can_stop_at_saved_order_without_final_reply(self):
+        bridge = object.__new__(Acp)
+        bridge.next_id = 0
+        bridge.deadline = time.monotonic() + 0.5
+        bridge.inbox = queue.Queue()
+        receipt = self.args.round.parent / "dispatch.json"
+        with patch.object(bridge, "send", side_effect=lambda **kwargs: teamwork.save(receipt, {"status": "dispatched"})):
+            self.assertEqual(bridge.call("session/prompt", stop_at_receipt=receipt), {"dispatch_saved": True})
 
     def test_upgrade_keeps_notes_outside_managed_block(self):
         path = self.project / "AGENTS.md"
