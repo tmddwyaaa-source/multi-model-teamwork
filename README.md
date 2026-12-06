@@ -1,14 +1,15 @@
-# Multi-Model Teamwork v0.2.1
+# Multi-Model Teamwork v0.3.0
 
-一个用于游戏制作的 Codex Skill。Gemini 负责未定的玩法和美术设计、制作指令和复审。Codex 负责派工、实现、集成与实玩验收。适合需要多轮制作的新游戏、重大改动，以及需要两种独立判断的设计问题。
+一个用于探索和制作游戏的 Codex Skill。还说不清想做什么时，Gemini 先带来几个能感受到差别的片段，Codex 可用小原型帮助判断。方向明确后，Gemini 给设计和制作指令并复审，Codex 负责派工、实现与实玩验收。
 
 [更新日志](CHANGELOG.md) · [GitHub 版本标签](https://github.com/tmddwyaaa-source/multi-model-teamwork/tags)
 
 ## 怎么协作
 
 - 改法已定的小改直接做，从实际入口验证。
+- 只有一个模糊感觉或参考时，从[方向探索](references/discovery.md)开始。先看片段、给反馈，有需要再做小原型。
 - 单个开放的玩法或美术问题先拿 Gemini 的制作指令，实现后对同一个候选复审。
-- 核心方向未定时，双方拿同一份原材，各自先出稿。Codex 汇报实质分歧和验证办法，方向确定后由 Gemini 排制作批次，Codex 派工并实玩。高影响改动由未参与实现的 Codex 子代理查漏。
+- 有需要独立判断的核心问题时，双方拿同一份原材，各自先出稿。Codex 汇报实质分歧和验证办法，方向确定后由 Gemini 排制作批次，Codex 派工并实玩。高影响改动由未参与实现的 Codex 子代理查漏。
 
 ## 安装与同步
 
@@ -60,9 +61,9 @@ git -C "$env:USERPROFILE\.codex\skills\multi-model-teamwork" pull --ff-only
 
 ## 试用
 
-> 使用 `$multi-model-teamwork`。让 Gemini 只做文字评审，为一个球场机关给一条可执行的设计指令。告诉我实际调用的模型和耗时，先不改项目。
+> 使用 `$multi-model-teamwork`。我只觉得把废弃机械接到角色身上的瞬间很有意思，暂时还没有定玩法。请 Gemini 先给我几个能感受到差别的片段，我想看完再说哪个有感觉。这轮先聊方向。
 
-确认调用成功后，再选一个玩法或美术方向未定的任务，要求两边各出一份方案。
+下一轮选一个片段，说哪一点有感觉或想改。让 Gemini 沿着这条反馈继续，发现需要试玩才能判断时再做小原型。
 
 ## 当前实测范围
 

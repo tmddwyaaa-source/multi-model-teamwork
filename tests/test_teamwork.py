@@ -413,7 +413,7 @@ class TeamworkGateTest(unittest.TestCase):
         path = self.project / "AGENTS.md"
         old = f"{teamwork.BEGIN}\nOld automation\n{teamwork.END}"
         path.write_text("User prefix\n" + old + "\nUser suffix\n", encoding="utf-8")
-        with patch.object(teamwork, "PREVIOUS_RULE_SHA256", hashlib.sha256(old.encode()).hexdigest()):
+        with patch.object(teamwork, "PREVIOUS_RULE_SHA256", {hashlib.sha256(old.encode()).hexdigest()}):
             self.assertEqual(teamwork.install(self.args)["status"], "upgraded")
         result = teamwork.read(path)
         self.assertEqual(result, "User prefix\n" + teamwork.PROJECT_RULE + "\nUser suffix\n")

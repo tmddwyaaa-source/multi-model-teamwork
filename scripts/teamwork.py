@@ -21,11 +21,14 @@ RULES = BRIDGE.parent.parent / "rules" / "GEMINI.md"
 FRONTEND = BRIDGE.parent.parent / "references" / "upstream" / "gemini-frontend-design" / "SKILL.md"
 BEGIN = "<!-- multi-model-teamwork:begin -->"
 END = "<!-- multi-model-teamwork:end -->"
-PREVIOUS_RULE_SHA256 = "35a1a1153cb4caa91b6b3c62e08d1143a3d31a8fd36d2edf58d716935c085896"
+PREVIOUS_RULE_SHA256 = {
+    "35a1a1153cb4caa91b6b3c62e08d1143a3d31a8fd36d2edf58d716935c085896",
+    "44b4e7d232aed5d8f9766324d1fde08a2013095ce3965d7fcecd2793f0248adc",
+}
 PROJECT_RULE = f"""{BEGIN}
 ## 双模型制作
-- 主控先核对项目入口、已确认设计和验收目标。明确的小改直接做。关键未定方向按 $multi-model-teamwork 的独立提案流程。
-- 开局确认核心玩法并写入项目设计记录。美术制作沿用已确认的规则、输入和结算。需要调整玩法时，先拿证据确认取舍，再更新设计记录。
+- 主控先核对项目入口、已确认设计和验收目标。明确的小改直接做。用户还在找感觉时，用 $multi-model-teamwork 的方向探索，先给能回应的片段。遇到重要而具体的分歧时再独立出稿。
+- 方向形成后确认核心玩法并写入项目设计记录。美术制作沿用已确认的规则、输入和结算。需要调整玩法时，先拿证据确认取舍，再更新设计记录。
 - 有具体视觉选择的界面、场景或反馈任务，准备真实基线和锁定项后用该 Skill 的 scripts/teamwork.py 美术派工。Gemini 发美术制作和返工单，主控负责隔离工作区、提交候选和工程验收。
 - 通过脚本收到「工作器任务」时按任务单实现，仅修改允许范围，交回结果和自测。主控接手复验。
 {END}"""
@@ -127,8 +130,8 @@ def install(args):
         expected = PROJECT_RULE.encode("utf-8")
         if current == expected:
             return {"status": "already_configured", "path": str(path)}
-        if hashlib.sha256(current).hexdigest() != PREVIOUS_RULE_SHA256:
-            raise WorkflowError("此项目的协作段已经自定义。请手动合并新版美术派工约定。")
+        if hashlib.sha256(current).hexdigest() not in PREVIOUS_RULE_SHA256:
+            raise WorkflowError("此项目的协作段已经自定义。请手动合并新版协作约定。")
         if b"\r\n" in contents[left:right]:
             expected = expected.replace(b"\n", b"\r\n")
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
