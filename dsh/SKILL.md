@@ -2,10 +2,10 @@
 name: dsh-gemini-teamwork
 description: 在 Paean 的 DeepSeek Harness（DSH）中与 Gemini 协作设计、制作或接手游戏项目。适用于参考素材探索、玩法讨论、具体美术派工和按候选版本复审。当前 DSH 会话负责实现、集成与实玩验收。已定的小改通常直接做。
 metadata:
-  version: "0.1.0"
+  version: "0.2.0"
 ---
 
-# DSH + Gemini Teamwork
+# DSH + Gemini Teamwork v0.2.0
 
 在 Paean 新会话输入 `/dsh-gemini-teamwork`，随后像平时一样讨论或安排项目。需要的 Gemini 调用和脚本由当前 Paean 会话操作。开始时说明本轮在探索、制作或验收哪一步，以及 Gemini 是否参与。术语学习使用用户另行点名的 Skill。
 
@@ -36,3 +36,9 @@ python "$Skill/scripts/gemini_review.py" --role art-review --prompt-file "candid
 ```
 
 Windows 需要使用既有代理时加 `--windows-proxy`。本机已安装在 D 盘的 Antigravity 启动脚本可被识别，也可用 `AGY_WINDOWS_PROXY` 指定。代理只用于本次 Gemini 子进程。工程任务按 DSH 会话现有权限执行。
+
+## 从讨论到实玩
+
+- 只在用户手动点名时使用 `game-design-vocabulary`。可跨游戏提问、解释术语，用户明确要应用的内容才写入设计。学习进度不阻塞制作。
+- 具体界面派工和复审用 `--direct-art interface` 的资料包。Google 指南提供排版与层次，[游戏控件动效](rules/game-ui-motion.md)启发形变、节奏与场景响应。让 Gemini 根据本作决定表现。若用户点名完整版动效 Skill，另读其源码示例，提炼适用部分写入简报。
+- 用户目标涉及策略、手感或操作选择变化时，开工清单写 `experience`。对照基线实玩，用 [playtest](references/execution.md#体验验收) 记录证据。工程、视觉、玩家行为分开汇报。普通修复无需加这一步。

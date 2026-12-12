@@ -1,4 +1,4 @@
-# DSH Gemini Teamwork（`dsh-gemini-teamwork`）
+# DSH Gemini Teamwork v0.2.0（`dsh-gemini-teamwork`）
 
 Paean Harness / DeepSeek Harness（DSH）里的多模型协作技能：Gemini 看素材、给设计改法和美术派工，当前 DSH 会话负责实现、集成与实玩验收。
 
@@ -6,14 +6,14 @@ Codex 版在仓库的 [`codex/`](../codex/) 目录，两者脚本不通用。
 
 ## 装到哪
 
-DSH 只扫描两个技能根：
+在 Paean 中优先使用下列安装位置。
 
 | 根目录 | 用途 |
 |---|---|
 | `~/.paean-harness/skills/` | Paean Harness 自己的根（推荐） |
 | `~/.agents/skills/` | 多个 agent 工具共用的根 |
 
-装到其他位置（例如旧的 `~/.dsh/skills/`、`~/.codex/skills/`）**不会生效**——那些目录不会被扫描，技能名也搜不到。
+独立 DSH 与 Paean 的技能目录可能不同。使用旧的 `~/.dsh/skills/` 前，先确认当前客户端能发现技能。
 
 ### Windows
 

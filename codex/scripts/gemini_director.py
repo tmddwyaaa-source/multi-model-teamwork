@@ -37,7 +37,7 @@ def server_for(args, folder, plan):
             "args": [str(Path(__file__).resolve()), str(spec)], "env": []}
 
 
-def work_order(spec, arguments):
+def work_order(spec, arguments, *, source="gemini_mcp"):
     if not isinstance(arguments, dict):
         raise teamwork.WorkflowError("工单参数必须是对象。")
     rows = teamwork.validate_directives({"decision": "ready", "directives": arguments.get("directives")})
@@ -66,7 +66,7 @@ def work_order(spec, arguments):
         raise teamwork.WorkflowError("该回合的工单已被锁定，将继续使用第一张工单。") from exc
     pending = claim / "pending.json"
     teamwork.save(pending, {
-        "source": "gemini_mcp", "base": config["base"], "directives": directives,
+        "source": source, "base": config["base"], "directives": directives,
         "status": "dispatched", "execution": "separate", "at": teamwork.now(),
     })
     pending.replace(receipt)

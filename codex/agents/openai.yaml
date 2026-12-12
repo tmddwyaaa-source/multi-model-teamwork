@@ -1,4 +1,4 @@
 interface:
-  display_name: "Multi-Model Teamwork v0.3.0"
+  display_name: "Multi-Model Teamwork v0.4.0"
   short_description: "Gemini 和 Codex 一起找游戏方向、推进制作并实玩验收"
-  default_prompt: "使用 $multi-model-teamwork 推进这个游戏任务。方向模糊就先找几个可感受的片段，方向明确后再安排制作和实玩验收。"
+  default_prompt: "使用 $multi-model-teamwork 推进这个游戏任务。方向模糊就自由讨论，方向明确后再安排制作和实玩验收。"

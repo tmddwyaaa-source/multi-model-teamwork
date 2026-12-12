@@ -107,7 +107,7 @@ def plan_record(args, filename="plan.json"):
     if Path(plan["project"]) != args.project:
         raise WorkflowError("这份制作指令属于另一个项目目录。")
     materials = [plan["brief"], plan["rules"], *plan["images"]]
-    materials.extend(plan[key] for key in ("gameplay_lock", "frontend", "takeover_basis", "dispatch") if key in plan)
+    materials.extend(plan[key] for key in ("gameplay_lock", "frontend", "takeover_basis", "dispatch", "motion") if key in plan)
     if "acceptance" in plan:
         materials.append(plan["acceptance"])
     for item in materials:
@@ -136,8 +136,10 @@ def acceptance_rows(path):
         media = row.get("design")
         if "design" in row and media not in ("image", "frames", "video", "audio"):
             raise WorkflowError(f"{item} 的 design 须是 image、frames、video 或 audio。")
-        if not command and not media:
-            raise WorkflowError(f"{item} 缺工程或设计验证。")
+        if "experience" in row and (not isinstance(row["experience"], str) or not row["experience"].strip()):
+            raise WorkflowError(f"{item} 需要写清要观察的玩家行为。")
+        if not command and not media and not row.get("experience"):
+            raise WorkflowError(f"{item} 缺工程、设计或体验验证。")
         entries[item] = row
     return entries
 
@@ -149,7 +151,7 @@ def round_acceptance(args, plan):
 
 def acceptance_prompt(rows):
     return json.dumps([
-        {key: row[key] for key in ("id", "requirement", "scenario", "design") if key in row}
+        {key: row[key] for key in ("id", "requirement", "scenario", "design", "experience") if key in row}
         for row in rows.values()
     ], ensure_ascii=False)
 
@@ -215,6 +217,8 @@ def director_context(args, plan):
     if "frontend" in plan:
         text += ("\n\n以下是 Google 官方前端设计指南。结合已锁定的玩法、美术和素材限制取用适用部分。\n"
                  + required_text(args.round / plan["frontend"]["file"]))
+    if "motion" in plan:
+        text += "\n\n" + required_text(args.round / plan["motion"]["file"])
     return text
 
 
@@ -223,6 +227,7 @@ def start_art_direction(args, plan):
     plan["gameplay_lock"] = snapshot(args.gameplay_lock, args.round, "gameplay-lock.txt")
     if args.direct_art == "interface":
         plan["frontend"] = snapshot(FRONTEND, args.round, "frontend-skill.md")
+        plan["motion"] = snapshot(RULES.with_name("game-ui-motion.md"), args.round, "motion.md")
     save(args.round / "draft-plan.json", plan)
     folder = new_attempt(args.round / "design-dispatch")
     prompt = folder / "design-request.txt"
@@ -651,7 +656,9 @@ def collaboration_status(args):
     origin = plan.get("takeover_origin")
     pending = [item for item, row in round_acceptance(args, plan).items()
                if row.get("design") and review_items.get(item, {}).get("verdict") != "pass"]
-    return {"status": "collaboration_status", "candidate": revision,
+    pending_play = [key for key, row in round_acceptance(args, plan).items()
+                    if "experience" in row and not experience_passed(args.round, revision, key, row["experience"])]
+    return {"status": "collaboration_status", "candidate": revision, "experience_pending": pending_play,
             "incidents": incidents, "orders": orders, "takeover_basis": origin, "design_pending": pending}
 
 
@@ -819,12 +826,50 @@ def review(args):
     return {"status": "design_" + result["verdict"], "candidate": revision, **details}
 
 
+def playtest(args):
+    plan, revision = candidate(args)
+    row = round_acceptance(args, plan).get(args.item)
+    if not row or not row.get("experience"):
+        raise WorkflowError("请选开工清单中声明了 experience 的项目。")
+    report = load(args.evidence)
+    if not isinstance(report, dict) or report.get("candidate") != revision or report.get("item") != args.item:
+        raise WorkflowError("试玩记录与候选版本或验收项不符。")
+    verdict = report.get("verdict")
+    if verdict not in ("pass", "changes", "insufficient"):
+        raise WorkflowError("试玩结论需要 pass、changes 或 insufficient。")
+    for key in ("entry", "input", "baseline", "observed", "reason", "trace"):
+        if not isinstance(report.get(key), str) or not report[key].strip():
+            raise WorkflowError(f"试玩记录缺少 {key}。")
+    trace = (args.evidence.parent / report["trace"]).resolve()
+    if trace == args.evidence.resolve():
+        raise WorkflowError("请附独立的操作日志、录像或试玩记录。")
+    folder = new_attempt(args.round / f"playtest-{revision}" / args.item)
+    evidence = snapshot(trace, folder, "trace" + trace.suffix)
+    save(folder / "result.json", {"candidate": revision, "item": args.item,
+         "goal": row["experience"], "report": report, "trace": evidence, "at": now()})
+    return {"status": "experience_" + verdict, "candidate": revision, "item": args.item}
+
+
+def experience_passed(directory, revision, item, goal):
+    try:
+        folder = latest(directory / f"playtest-{revision}" / item)
+        record = load(folder / "result.json")
+        trace = record["trace"]
+        return (record["candidate"] == revision and record["item"] == item
+                and record["goal"] == goal and record["report"]["verdict"] == "pass"
+                and digest(folder / trace["file"]) == trace["sha256"])
+    except (WorkflowError, OSError, KeyError, ValueError, TypeError):
+        return False
+
+
 def check(args):
     plan, revision = candidate(args)
     rows = round_acceptance(args, plan)
     if not rows:
         raise WorkflowError("旧轮次只有整轮回执。保留历史结果，新建带逐项验收清单的轮次再收口。")
     for item, row in rows.items():
+        if "experience" in row and not experience_passed(args.round, revision, item, row["experience"]):
+            raise WorkflowError(f"{item} 缺同版本体验通过记录或证据已变化。")
         if "test" not in row:
             continue
         try:
@@ -888,6 +933,10 @@ def main():
     visual.add_argument("--evidence", type=Path, required=True)
     visual.add_argument("--image", type=Path, action="append", default=[])
     visual.set_defaults(func=review)
+    play = commands.add_parser("playtest")
+    play.add_argument("--item", required=True)
+    play.add_argument("--evidence", type=Path, required=True)
+    play.set_defaults(func=playtest)
     commands.add_parser("check").set_defaults(func=check)
     commands.add_parser("status").set_defaults(func=collaboration_status)
     args = parser.parse_args()
@@ -911,6 +960,8 @@ def main():
                     raise WorkflowError("请确认本地交接记录目录已被 Git 忽略。")
         result = args.func(args)
         emit(result)
+        if args.action == "playtest":
+            return int(result["status"] != "experience_pass")
         return int(args.action == "review" and result["status"] != "design_pass")
     except (WorkflowError, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
         emit({"status": "error", "error": str(exc)})

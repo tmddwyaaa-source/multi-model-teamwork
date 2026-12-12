@@ -1,15 +1,15 @@
-> **本目录是 Codex 版，内容与 v0.3.0 完全一致。** 仓库根另有 Paean / DeepSeek Harness 用的 [`dsh/`](../dsh/) 变体，两者脚本不通用，别混用。本目录的安装命令在下方，已按新的目录结构改好。
+> 本目录是 Codex 版。Paean 用户请安装仓库中的 [DSH 版](../dsh/)。
 
-# Multi-Model Teamwork v0.3.0
+# Multi-Model Teamwork v0.4.0
 
-一个用于探索和制作游戏的 Codex Skill。还说不清想做什么时，Gemini 先带来几个能感受到差别的片段，Codex 可用小原型帮助判断。方向明确后，Gemini 给设计和制作指令并复审，Codex 负责派工、实现与实玩验收。
+一个用于探索和制作游戏的 Codex Skill。还说不清想做什么时，双方都可以自由发想，Codex 可用小原型帮助判断。方向明确后，Gemini 给设计和制作指令并复审，Codex 负责派工、实现与实玩验收。
 
-[更新日志](CHANGELOG.md) · [GitHub 版本标签](https://github.com/tmddwyaaa-source/multi-model-teamwork/tags)
+[更新日志](../CHANGELOG.md) · [GitHub 版本标签](https://github.com/tmddwyaaa-source/multi-model-teamwork/tags)
 
 ## 怎么协作
 
 - 改法已定的小改直接做，从实际入口验证。
-- 只有一个模糊感觉或参考时，从[方向探索](references/discovery.md)开始。先看片段、给反馈，有需要再做小原型。
+- 只有一个模糊感觉或参考时，从[方向探索](references/discovery.md)开始。沿你的反应继续，必要时做小原型。
 - 单个开放的玩法或美术问题先拿 Gemini 的制作指令，实现后对同一个候选复审。
 - 有需要独立判断的核心问题时，双方拿同一份原材，各自先出稿。Codex 汇报实质分歧和验证办法，方向确定后由 Gemini 排制作批次，Codex 派工并实玩。高影响改动由未参与实现的 Codex 子代理查漏。
 
@@ -19,9 +19,9 @@
 
 ### macOS
 
-在终端使用已安装的 [GitHub CLI](https://cli.github.com/)。第一次执行 `gh auth login`，用有权访问私有仓库的账号登录。已经登录可跳过。
+在终端使用已安装的 [GitHub CLI](https://cli.github.com/)。第一次执行 `gh auth login`，用自己的 GitHub 账号登录。已经登录可跳过。
 
-仓库现在按宿主分目录，先浅克隆到工作区，再把 `codex/` 的内容装成技能目录。
+仓库现在按宿主分目录，先克隆到工作区，再把 `codex/` 的内容装成技能目录。
 
 ```sh
 mkdir -p "$HOME/.agents/skills/multi-model-teamwork"

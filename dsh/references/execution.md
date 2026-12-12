@@ -24,7 +24,7 @@ python $Teamwork --project $Project --round $Round check
 
 ### 开工清单和候选证据
 
-`acceptance.json` 示例。短 ID 稳定对应一项用户要求。一项可以同时有 `test` 和 `design`，按它实际需要的验证填写。工程命令使用项目已有的可信测试，脚本从项目根目录执行，不经过 shell。
+`acceptance.json` 示例。短 ID 稳定对应一项用户要求。一项可组合 `test`、`design` 和 `experience`，按它实际需要的验证填写。工程命令使用项目已有的可信测试，脚本从项目根目录执行，不经过 shell。
 
 ```json
 [
@@ -55,3 +55,21 @@ python $Teamwork --project $Project --round $Round check
 - 工单已落盘，Gemini 随后断开时，照已存工单接着做。当前 DSH 会话中断时，确认原会话已停止，在同一工作区运行 `build --resume`。核对未提交差异和最后实测，再完成剩余工作。若用户撤回该工单，确认工作区没有未交回改动后运行 `cancel-build` 释放登记。
 - 首单缺失时，继续可以独立做的复现、取证和测试。若用户明确批准过具体视觉方案，直接派工失败后可在基线上用 `takeover --reason "具体原因" --approved-direction approved.json`，再执行正常接单和交回。文件内容为 `{"directives":[{"location":"位置","change":"用户批准的改法","acceptance":"可见标准"}]}`。
 - 候选复审失联、局部通过或素材不完整时，保留最后候选、各项证据和待验项，交付授权范围内的试玩结果。从相同候选继续补证据，有实质改动则在新候选复核。
+
+## 体验验收
+
+在原有清单项里加 `"experience":"改变轴距后，玩家在同一回头弯是否改变入弯线路"`。可以与 test 或 design 并列。保持赛道与输入设备一致，从正常入口分别开两次。只测到转向参数变化时填 insufficient。记录是谁操作的，模拟输入无法证明真人偏好。
+
+使用与本轮相同的项目和轮次参数，执行 `playtest --item turn --evidence play.json`。下例为格式示意，请替换成真实记录。
+
+```json
+{
+  "item": "turn", "candidate": "替换为完整候选提交号",
+  "entry": "正常开赛进入第一个回头弯", "input": "测试者用键盘操控两套轴距",
+  "baseline": "长轴距提前走外线", "observed": "短轴距改走内线",
+  "reason": "同一测试者的入弯选择发生变化，仅覆盖此弯",
+  "trace": "runs/turn.log", "verdict": "pass"
+}
+```
+
+trace 指向独立的实玩日志或录像，相对路径从 play.json 所在目录算起。脚本存档并校验证据摘要。结论为 pass、changes 或 insufficient。status 的 experience_pending 列出待验项。check 只接受同候选最新通过记录。脚本无法判断证据是否支持结论，由主控核对。

@@ -386,6 +386,81 @@ class TeamworkGateTest(unittest.TestCase):
         self.assertEqual(status["orders"]["rework"]["basis"], "gemini_mcp")
         self.assertIn("GPT 工作器超时", status["incidents"]["rework"])
 
+    def test_reply_order_uses_real_scope_and_keeps_review_separate(self):
+        self.args.direct_art = "interface"
+        self.args.dispatch_via = "reply"
+        self.args.gameplay_lock = self.brief
+        self.args.worker_timeout = 4
+        self.args.worker_model = self.args.worker_effort = None
+        change = dict(location="top", change="bend edge", acceptance="clear label")
+        payload = dict(decision="ready", directives=[change], source="forged")
+        with patch.object(teamwork, "call_gemini", return_value=("test", payload)):
+            result = teamwork.plan(self.args)
+        self.assertEqual(result["source"], "gemini_reply")
+        plan = teamwork.plan_record(self.args)
+        self.assertIn("motion", plan)
+        self.assertIn("frontend", plan)
+        request = next(self.args.round.rglob("design-request.txt")).read_text(encoding="utf-8")
+        self.assertIn("## 游戏控件与场景", request)
+        self.assertNotIn("调用 dispatch_codex", request)
+        for verdict in ("pass", "changes"):
+            folder = teamwork.new_attempt(self.args.round / "review")
+            prompt = folder / "review-request.txt"
+            prompt.write_text("review", encoding="utf-8")
+            review = dict(items={"main": {"verdict": verdict}}, rework=[change])
+            with patch.object(teamwork, "call_gemini", return_value=("test", review)):
+                _, order = teamwork.call_director(self.args, plan, folder, prompt, [])
+            self.assertEqual(order is not None, verdict == "changes")
+        (self.args.round / "motion.md").write_text("changed", encoding="utf-8")
+        with self.assertRaises(teamwork.WorkflowError):
+            teamwork.plan_record(self.args)
+
+    def test_experience_needs_its_own_current_trace(self):
+        self.args.acceptance.unlink()
+        teamwork.save(self.args.acceptance, [dict(self.scenario, experience="Change driving line")])
+        self.make_candidate()
+        self.pass_engineering()
+        self.accept_design()
+        with self.assertRaisesRegex(teamwork.WorkflowError, "体验"):
+            teamwork.check(self.args)
+        trace = self.args.round.parent / "trace.txt"
+        trace.write_text("sample driving log", encoding="utf-8")
+        report = dict(item="main", candidate=self.args.candidate, entry="race", input="turn",
+                      baseline="outside", observed="inside", reason="shorter wheelbase",
+                      trace=trace.name, verdict="pass")
+        def record(**kwargs):
+            self.args.evidence.unlink()
+            teamwork.save(self.args.evidence, dict(report, **kwargs))
+            teamwork.playtest(self.args)
+        with self.assertRaisesRegex(teamwork.WorkflowError, "候选"):
+            record(candidate="old")
+        record()
+        self.assertEqual(teamwork.check(self.args)["status"], "ready")
+        next(self.args.round.rglob("trace.txt")).write_text("changed", encoding="utf-8")
+        with self.assertRaisesRegex(teamwork.WorkflowError, "体验"):
+            teamwork.check(self.args)
+        record()
+        record(verdict="insufficient")
+        with self.assertRaisesRegex(teamwork.WorkflowError, "体验"):
+            teamwork.check(self.args)
+
+    def test_visual_prompt_has_motion_once(self):
+        text = prompt_blocks(self.brief, [], "art-review")[0]["text"]
+        self.assertIn("## 游戏控件与场景", text)
+        self.brief.write_text(text, encoding="utf-8")
+        self.assertEqual(prompt_blocks(self.brief, [], "art-review")[0]["text"].count("## 游戏控件与场景"), 1)
+
+    def test_new_dispatch_wrapper(self):
+        client = Acp.__new__(Acp)
+        client.permitted_tool = gemini_director.ACP_TOOL
+        raw = dict(ServerName="teamwork", ToolName="dispatch_codex")
+        call = dict(name="call_mcp_tool", rawInput=raw)
+        self.assertTrue(client.allows_tool(call))
+        for invalid in (None, {}, dict(raw, ServerName="other"), dict(raw, ToolName="other")):
+            self.assertFalse(client.allows_tool(dict(call, rawInput=invalid)))
+        client.permitted_tool = None
+        self.assertFalse(client.allows_tool(call))
+
     def test_dispatch_permission_is_limited_to_the_named_tool(self):
         bridge = object.__new__(Acp)
         bridge.permitted_tool = gemini_director.ACP_TOOL

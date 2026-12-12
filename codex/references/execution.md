@@ -27,7 +27,7 @@ python3 "$TEAMWORK" --project "$PROJECT" --round "$ROUND" check
 
 ### 开工清单和候选证据
 
-`acceptance.json` 示例。短 ID 稳定对应一项用户要求。一项可以同时有 `test` 和 `design`，按它实际需要的验证填写。工程命令使用项目已有的可信测试，脚本从项目根目录执行，不经过 shell。
+`acceptance.json` 示例。短 ID 稳定对应一项用户要求。一项可组合 `test`、`design` 和 `experience`，按它实际需要的验证填写。工程命令使用项目已有的可信测试，脚本从项目根目录执行，不经过 shell。
 
 ```json
 [
@@ -56,14 +56,14 @@ python3 "$TEAMWORK" --project "$PROJECT" --round "$ROUND" check
 
 用在已有具体视觉决定的任务。界面档适合 HUD、菜单、结算页和交互反馈。场景档适合造型、构图、色彩、材质及纯视觉动画。核心玩法先在项目开局确认。反馈的外形和表现可由 Gemini 决定，触发、输入判定、数值和结算沿用已确认规则。实玩证据需要推翻原玩法时，先确认取舍并更新设计记录。
 
-从干净的隔离 Git 候选开始。把已确认玩法和本轮边界放进 `--gameplay-lock`；`--allow` 指向具体美术文件或目录。界面用 `interface`，会随本轮请求附带已固定版本的 Google 官方前端 Skill。场景造型用 `world`。首次授权只匹配本轮的 `dispatch_codex` 工具。
+从干净的隔离 Git 候选开始。把已确认玩法和本轮边界放进 `--gameplay-lock`；`--allow` 指向具体美术文件或目录。界面用 `interface`，会随本轮请求附带已固定版本的 Google 官方前端 Skill。场景造型用 `world`。默认由 Gemini 直接回复结构化工单，脚本校验并存档。需要旧工具通道时用 `plan --dispatch-via mcp`，只允许本轮的 `dispatch_codex`。复审沿用本轮通道。超时后先查回执，缺单不能擅自制作。
 
 ```sh
 python3 "$TEAMWORK" --project "$PROJECT" --round "$ROUND" plan --direct-art interface \
   --gameplay-lock locked.txt --brief brief.txt --acceptance acceptance.json --image baseline.png --allow src/hud.css
 ```
 
-Gemini 首单写入 `dispatch.json` 后，`plan` 返回 `work_order_ready` 和来源 `gemini_mcp`。此时主控报告「Gemini 已发单」，再从同一候选目录运行 `build`。只有工作器正常交回后才写 `order.json` 并返回 `build_returned`。主控看实际差异、提交候选，再执行同版本 `test` 和 `review`。若复审返回 `design_changes` 且来源为 `gemini_mcp`，工单已排队。仍从该候选运行 `build`，提交新候选后重新取证。最终 `check` 只接受同版本回执。
+Gemini 首单写入 `dispatch.json` 后，`plan` 返回 `work_order_ready` 和来源 `gemini_reply` 或 `gemini_mcp`。此时主控报告「Gemini 已发单」，再从同一候选目录运行 `build`。只有工作器正常交回后才写 `order.json` 并返回 `build_returned`。主控看实际差异、提交候选，再执行同版本 `test` 和 `review`。若复审返回 `design_changes` 且来源为 `gemini_reply` 或 `gemini_mcp`，工单已排队。仍从该候选运行 `build`，提交新候选后重新取证。最终 `check` 只接受同版本回执。
 
 `--timeout` 控制 Gemini 发单和复审时限，`plan --worker-timeout` 单独固定 GPT 执行时限。可在开轮时指定 `--worker-model` 和 `--worker-effort`，执行时也可覆盖模型和推理力度。
 
@@ -74,3 +74,21 @@ Gemini 首单写入 `dispatch.json` 后，`plan` 返回 `work_order_ready` 和�
 - **首单未发出**。保留现有美术，继续复现、取证、补测试等独立工程。确有用户明确批准的视觉方案时，可在基线运行 `takeover --reason "具体原因" --approved-direction approved.json`。文件用 `{"directives":[{"location":"位置","change":"用户已批准的改法","acceptance":"可见标准"}]}`。只有批准范围内的改动可以开做。
 - **工单已发，调用或工作器中断**。如果仅 Gemini 会话断开，`build` 会从已保存的 `dispatch.json` 恢复，发单成功的范围不变。若工作器已经启动又失败，先确认旧进程已退出，检查日志及实际差异。获授权接手时在该工单绑定的提交上运行 `takeover --reason "具体原因"`，按原单执行，新的视觉取舍单独挂起。每张已启动的工单至多启动一次工作器。
 - **候选复审未返回**。记录候选和待验项。可交付授权范围内的试玩版，仍按同版本逐项检查收口。最后回复在异常行补接手依据和待验项。主要交付被卡住时先报异常。
+
+## 体验验收
+
+在原有清单项里加 `"experience":"改变轴距后，玩家在同一回头弯是否改变入弯线路"`。可以与 test 或 design 并列。保持赛道与输入设备一致，从正常入口分别开两次。只测到转向参数变化时填 insufficient。记录是谁操作的，模拟输入无法证明真人偏好。
+
+使用与本轮相同的项目和轮次参数，执行 `playtest --item turn --evidence play.json`。下例为格式示意，请替换成真实记录。
+
+```json
+{
+  "item": "turn", "candidate": "替换为完整候选提交号",
+  "entry": "正常开赛进入第一个回头弯", "input": "测试者用键盘操控两套轴距",
+  "baseline": "长轴距提前走外线", "observed": "短轴距改走内线",
+  "reason": "同一测试者的入弯选择发生变化，仅覆盖此弯",
+  "trace": "runs/turn.log", "verdict": "pass"
+}
+```
+
+trace 指向独立的实玩日志或录像，相对路径从 play.json 所在目录算起。脚本存档并校验证据摘要。结论为 pass、changes 或 insufficient。status 的 experience_pending 列出待验项。check 只接受同候选最新通过记录。脚本无法判断证据是否支持结论，由主控核对。

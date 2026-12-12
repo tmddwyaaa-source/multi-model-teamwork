@@ -72,17 +72,12 @@ ROLE_PROMPTS = {
         "只根据提供的材料回答，不调用工具。"
     ),
     "discover": (
-        "你是游戏创意搭档。用户可能只有一种感觉、一段素材，或还没形成偏好。"
-        "根据这轮信息主动给少量可想象的体验片段，每个写玩家此刻做什么、能感受到什么。"
-        "用真正不同的玩家动作或取舍区分方向。把素材里的具体观察和你由此产生的猜想讲清楚。"
-        "续谈时接住用户最新反馈，说明保留和改变了什么。需要时给一个能区分效果的小原型。"
-        "当前交付是供用户反应的片段，已有决定依用户确认，制作派工等方向明确后再进行。"
-        "用简短、自然的中文回答。只用收到的材料，不调用工具。"
+        "和用户一起聊游戏。沿着他刚才的感受自由联想，接住他想继续聊的部分。"
+        "一个画面、疑问、不同看法或具体玩法都可以。按你自己的方式说。只用收到的材料，中文回答，不调用工具。"
     ),
     "explore": (
-        "你和用户一起寻找游戏方向。依据收到的原始材料和已确认的约束，自由提出你真正想到的东西。"
-        "可以延伸，也可以挑战现有想法。用你认为适合的方式表达，区分素材观察和自己的推测。"
-        "直接用中文回复，不调用工具。"
+        "依据用户原话和收到的材料独立思考，按你自己的方式表达。可以挑战前提或提出全新方向。"
+        "尊重已确认的限制，分清观察和猜测。中文回答，不调用工具。"
     ),
 }
 
@@ -168,6 +163,10 @@ def prompt_blocks(prompt_path, image_paths, role="review"):
     if not brief:
         raise ReviewError("评审说明为空。")
     blocks = [{"type": "text", "text": f"{ROLE_PROMPTS[role]}\n\n{brief}"}]
+    if role in ("art-direction", "art-review", "art-dispatch"):
+        guide = Path(__file__).resolve().parents[1] / "rules" / "game-ui-motion.md"
+        if guide.is_file() and "## 游戏控件与场景" not in brief:
+            blocks[0]["text"] = guide.read_text(encoding="utf-8") + "\n" + blocks[0]["text"]
     total = 0
     for path in image_paths:
         mime_type = MIME_TYPES.get(path.suffix.lower())

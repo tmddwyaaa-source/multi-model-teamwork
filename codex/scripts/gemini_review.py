@@ -78,17 +78,12 @@ ROLE_PROMPTS = {
         "只根据提供的材料回答，不调用工具。"
     ),
     "discover": (
-        "你是游戏创意搭档。用户可能只有一种感觉、一段素材，或还没形成偏好。"
-        "根据这轮信息主动给少量可想象的体验片段，每个写玩家此刻做什么、能感受到什么。"
-        "用真正不同的玩家动作或取舍区分方向。把素材里的具体观察和你由此产生的猜想讲清楚。"
-        "续谈时接住用户最新反馈，说明保留和改变了什么。需要时给一个能区分效果的小原型。"
-        "当前交付是供用户反应的片段，已有决定依用户确认，制作派工等方向明确后再进行。"
-        "用简短、自然的中文回答。只用收到的材料，不调用工具。"
+        "和用户一起聊游戏。沿着他刚才的感受自由联想，接住他想继续聊的部分。"
+        "一个画面、疑问、不同看法或具体玩法都可以。按你自己的方式说。只用收到的材料，中文回答，不调用工具。"
     ),
     "explore": (
-        "你是独立出方案的游戏设计搭档。依据用户原始目标和已确定约束，提出一个有实质差异、"
-        "值得做小原型验证的方向。说明它为什么可能更好、主要代价和最低成本的验证。"
-        "只把推测当成待验证的假设，不要求先有截图。直接用中文回复，不调用工具。"
+        "依据用户原话和收到的材料独立思考，按你自己的方式表达。可以挑战前提或提出全新方向。"
+        "尊重已确认的限制，分清观察和猜测。中文回答，不调用工具。"
     ),
 }
 
@@ -150,12 +145,25 @@ class Acp:
                 raise ReviewError(f"{method}: {detail}")
             return message.get("result") or {}
 
+    def allows_tool(self, call):
+        if not self.permitted_tool or not isinstance(call, dict):
+            return False
+        if call.get("name") == self.permitted_tool:
+            return True
+        # Newer clients wrap the exact server/tool identity in a generic event.
+        raw = call.get("rawInput")
+        return (call.get("name") == "call_mcp_tool"
+                and self.permitted_tool == "mcp_teamwork_dispatch_codex"
+                and isinstance(raw, dict)
+                and raw.get("ServerName") == "teamwork"
+                and raw.get("ToolName") == "dispatch_codex")
+
     def handle_agent_message(self, message):
         method = message["method"]
         if "id" in message:
             if method == "session/request_permission":
                 params = message["params"]
-                if self.permitted_tool and params["toolCall"].get("name") == self.permitted_tool:
+                if self.allows_tool(params.get("toolCall")):
                     option = next((entry["optionId"] for entry in params["options"]
                                    if entry["kind"] == "allow_once"), None)
                     if option:
@@ -169,7 +177,7 @@ class Acp:
             return
         update = message["params"]["update"]
         kind = update.get("sessionUpdate")
-        if kind == "tool_call" and (not self.permitted_tool or update.get("name") != self.permitted_tool):
+        if kind == "tool_call" and not self.allows_tool(update):
             raise ReviewError(f"Gemini 尝试调用范围外工具（{update.get('name') or update.get('kind', 'unknown')}），本次评审已停止。")
         if kind == "agent_message_chunk":
             content = update.get("content", {})
@@ -186,6 +194,10 @@ def prompt_blocks(prompt_path, image_paths, role="review"):
     if not brief:
         raise ReviewError("评审说明为空。")
     blocks = [{"type": "text", "text": f"{ROLE_PROMPTS[role]}\n\n{brief}"}]
+    if role in ("art-direction", "art-review", "art-dispatch"):
+        guide = Path(__file__).resolve().parents[1] / "rules" / "game-ui-motion.md"
+        if guide.is_file() and "## 游戏控件与场景" not in brief:
+            blocks[0]["text"] = guide.read_text(encoding="utf-8") + "\n" + blocks[0]["text"]
     total = 0
     for path in image_paths:
         mime_type = MIME_TYPES.get(path.suffix.lower())
@@ -268,7 +280,7 @@ def review(args, started, *, mcp_servers=None, permitted_tool=None, dispatch_rec
                 turn = acp.call("session/prompt", sessionId=session_id, prompt=blocks,
                                 stop_at_receipt=dispatch_receipt)
                 if turn.get("dispatch_saved"):
-                    return {"dispatch_saved": True, "resumed": bool(args.resume_session),
+                    return {"dispatch_saved": True, "session_id": session_id, "resumed": bool(args.resume_session),
                             "media_sent": receipt_media(args.image)}
                 reply = "".join(acp.chunks).strip()
                 if turn.get("stopReason") != "end_turn" or not reply:
@@ -280,7 +292,15 @@ def review(args, started, *, mcp_servers=None, permitted_tool=None, dispatch_rec
                 return result
             finally:
                 if process.poll() is None:
-                    process.kill()
+                    if os.name == "nt" and args.windows_proxy:
+                        # The launcher owns the CLI child and its inherited pipes.
+                        try:
+                            subprocess.run(["taskkill.exe", "/PID", str(process.pid), "/T", "/F"],
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
+                    if process.poll() is None:
+                        process.kill()
                     process.wait()
 
 

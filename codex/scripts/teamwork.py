@@ -22,15 +22,16 @@ FRONTEND = BRIDGE.parent.parent / "references" / "upstream" / "gemini-frontend-d
 BEGIN = "<!-- multi-model-teamwork:begin -->"
 END = "<!-- multi-model-teamwork:end -->"
 PREVIOUS_RULE_SHA256 = {
+    "b520d7be1de5915eafb096771514dc7d09bb1018d64b926e060f7c2e4fdeb36e",
     "35a1a1153cb4caa91b6b3c62e08d1143a3d31a8fd36d2edf58d716935c085896",
     "44b4e7d232aed5d8f9766324d1fde08a2013095ce3965d7fcecd2793f0248adc",
 }
 PROJECT_RULE = f"""{BEGIN}
 ## 双模型制作
-- 主控先核对项目入口、已确认设计和验收目标。明确的小改直接做。用户还在找感觉时，用 $multi-model-teamwork 的方向探索，先给能回应的片段。遇到重要而具体的分歧时再独立出稿。
+- 主控先核对项目入口、已确认设计和验收目标。明确的小改直接做。用户还在找感觉时，用 $multi-model-teamwork 的方向探索，双方自由提想法，沿用户反馈推进。遇到重要而具体的分歧时再独立出稿。
 - 方向形成后确认核心玩法并写入项目设计记录。美术制作沿用已确认的规则、输入和结算。需要调整玩法时，先拿证据确认取舍，再更新设计记录。
 - 有具体视觉选择的界面、场景或反馈任务，准备真实基线和锁定项后用该 Skill 的 scripts/teamwork.py 美术派工。Gemini 发美术制作和返工单，主控负责隔离工作区、提交候选和工程验收。
-- 通过脚本收到「工作器任务」时按任务单实现，仅修改允许范围，交回结果和自测。主控接手复验。
+- 通过脚本收到「工作器任务」时按任务单实现，仅修改允许范围，交回结果和自测。主控接手复验。涉及玩家行为变化时，单列体验目标并从正常入口试玩。
 {END}"""
 
 
@@ -178,7 +179,7 @@ def plan_record(args, filename="plan.json"):
     if Path(plan["project"]) != args.project:
         raise WorkflowError("这份制作指令属于另一个项目目录。")
     materials = [plan["brief"], plan["rules"], *plan["images"]]
-    materials.extend(plan[key] for key in ("gameplay_lock", "frontend", "takeover_basis", "dispatch") if key in plan)
+    materials.extend(plan[key] for key in ("gameplay_lock", "frontend", "takeover_basis", "dispatch", "motion") if key in plan)
     if "acceptance" in plan:
         materials.append(plan["acceptance"])
     for item in materials:
@@ -207,8 +208,10 @@ def acceptance_rows(path):
         media = row.get("design")
         if "design" in row and media not in ("image", "frames", "video", "audio"):
             raise WorkflowError(f"{item} 的 design 须是 image、frames、video 或 audio。")
-        if not command and not media:
-            raise WorkflowError(f"{item} 缺工程或设计验证。")
+        if "experience" in row and (not isinstance(row["experience"], str) or not row["experience"].strip()):
+            raise WorkflowError(f"{item} 需要写清要观察的玩家行为。")
+        if not command and not media and not row.get("experience"):
+            raise WorkflowError(f"{item} 缺工程、设计或体验验证。")
         entries[item] = row
     return entries
 
@@ -220,7 +223,7 @@ def round_acceptance(args, plan):
 
 def acceptance_prompt(rows):
     return json.dumps([
-        {key: row[key] for key in ("id", "requirement", "scenario", "design") if key in row}
+        {key: row[key] for key in ("id", "requirement", "scenario", "design", "experience") if key in row}
         for row in rows.values()
     ], ensure_ascii=False)
 
@@ -264,6 +267,21 @@ def call_director(args, plan, folder, prompt, images, session=None):
 
     server = server_for(args, folder, plan)
     receipt = folder / "dispatch.json"
+    if plan.get("dispatch_via") == "reply":
+        from gemini_director import work_order
+        reviewing = prompt.name == "review-request.txt"
+        role = "art-review" if reviewing else "art-direction"
+        sid, payload = call_gemini(args, role, prompt, images, folder / "gemini.raw.json", session)
+        if not reviewing:
+            rows = validate_directives(payload)
+        else:
+            items = payload.get("items")
+            changes = any(isinstance(row, dict) and row.get("verdict") == "changes"
+                          for row in items.values()) if isinstance(items, dict) else payload.get("verdict") == "changes"
+            rows = payload.get("rework") if changes else None
+        if rows:
+            work_order(folder / "job.json", {"directives": rows}, source="gemini_reply")
+        return {"session_id": sid, "reply": json.dumps(payload)}, load(receipt) if receipt.is_file() else None
     request = SimpleNamespace(prompt_file=prompt, image=images, role="art-dispatch",
                               windows_proxy=args.windows_proxy, resume_session=session,
                               timeout=args.timeout)
@@ -292,23 +310,31 @@ def director_context(args, plan):
     if "frontend" in plan:
         text += ("\n\n以下是 Google 官方前端设计指南。结合已锁定的玩法、美术和素材限制取用适用部分。\n"
                  + required_text(args.round / plan["frontend"]["file"]))
+    if "motion" in plan:
+        text += "\n\n" + required_text(args.round / plan["motion"]["file"])
     return text
 
 
 def start_art_direction(args, plan):
     plan["direct_art"] = args.direct_art
+    plan["dispatch_via"] = getattr(args, "dispatch_via", "mcp")
     plan["gameplay_lock"] = snapshot(args.gameplay_lock, args.round, "gameplay-lock.txt")
     if args.direct_art == "interface":
         plan["frontend"] = snapshot(FRONTEND, args.round, "frontend-skill.md")
+        plan["motion"] = snapshot(RULES.with_name("game-ui-motion.md"), args.round, "motion.md")
     save(args.round / "draft-plan.json", plan)
     folder = new_attempt(args.round / "design-dispatch")
     prompt = folder / "design-request.txt"
     put(prompt, director_context(args, plan) +
         "\n\n本轮验收范围\n" + acceptance_prompt(round_acceptance(args, plan)) +
         "\n\n本轮已授权美术范围：" + ", ".join(plan["allowed"]) +
+        ("\n只返回 JSON。若素材足够，在批准范围内决定具体美术做法，"
+        '使用 {"decision":"ready","directives":[{"location":"位置","change":"具体改法","acceptance":"可见验收标准"}]}。'
+        '若证据不足或需要调整锁定项，使用 {"decision":"blocked","reason":"具体缺项或需要确认的取舍"}。'
+        if plan["dispatch_via"] == "reply" else
         "\n确认素材足以做具体决定后，直接调用 dispatch_codex 发第一张美术工单。"
         "工单包含位置、改法和通过条件。除 dispatch_codex 外不要调用任何工具。若素材不足或者需要改动已锁定规则，说明要补什么，暂停派工。"
-        "工单存档即结束这一阶段。Codex 主控另行启动工作器。")
+        "工单存档即结束这一阶段。Codex 主控另行启动工作器。"))
     response, order = call_director(args, plan, folder, prompt,
         [args.round / item["file"] for item in plan["images"]])
     if order is None:
@@ -360,9 +386,9 @@ def takeover(args):
     approved = getattr(args, "approved_direction", None)
     if dispatch.is_file():
         order = load(dispatch)
-        if not isinstance(order, dict) or order.get("source") != "gemini_mcp" or order.get("base") != plan["base"]:
+        if not isinstance(order, dict) or order.get("source") not in ("gemini_mcp", "gemini_reply") or order.get("base") != plan["base"]:
             raise WorkflowError("工单来源或基线不匹配。")
-        basis, origin = dispatch, "gemini_mcp"
+        basis, origin = dispatch, order["source"]
     elif approved:
         basis, origin = approved, "user_approved"
         order = load(approved)
@@ -383,21 +409,26 @@ def review_art_direction(args, plan, revision, folder, evidence, images, instruc
     put(prompt, director_context(args, plan) + "\n\n候选提交 " + revision +
         "\n最初的制作判断\n" + json.dumps(plan["directives"], ensure_ascii=False) +
         "\n当前候选在实际入口的证据\n" + required_text(folder / evidence["file"]) +
+        ("\n若实际复审有 changes 项且可在授权范围内修正，在同一 JSON 对象增加 rework 数组，"
+        '数组元素为 {"location":"位置","change":"具体改法","acceptance":"可见标准"}。'
+        "证据不足记 insufficient。返工后须重新取证。"
+        if plan.get("dispatch_via") == "reply" else
         "\n若存在具体的美术偏差且可在授权范围内修复，调用 dispatch_codex 直接发返工单。"
-        "返工后须重新取证；若材料不足或需要改已定玩法，说明缺口并保持待验。" +
+        "返工后须重新取证；若材料不足或需要改已定玩法，说明缺口并保持待验。") +
         (instructions or '\n最终返回 JSON：{"verdict":"pass|changes|insufficient","observations":"按证据写清结论"}。'))
     response, order = call_director(args, {**plan, "base": revision}, folder, prompt,
         [folder / item["file"] for item in images], plan.get("session"))
     dispatch = folder / "dispatch.json"
     if order or dispatch.is_file():
         return {"verdict": "changes", "observations": "Gemini 已发返工单。主控运行 build，随后重新取证。",
-                "source": "gemini_mcp", "directives": (order or load(dispatch))["directives"]}
+                "source": "gemini_reply" if plan.get("dispatch_via") == "reply" else "gemini_mcp",
+                "directives": (order or load(dispatch))["directives"]}
     content = response["reply"].strip()
     fenced = re.fullmatch(r"\x60{3}(?:json)?\s*(.*?)\s*\x60{3}", content, re.S)
     result = json.loads(fenced.group(1) if fenced else content)
     if not isinstance(result, dict):
         raise WorkflowError("Gemini 美术复审缺少有效结论。")
-    # Dispatch provenance comes from the MCP receipt, never from model prose.
+    # Dispatch provenance comes from the saved receipt, never from model prose.
     return {key: result[key] for key in ("verdict", "observations", "items") if key in result}
 
 
@@ -481,7 +512,7 @@ def direct_order_available(args, plan):
 
 def queued_order(folder, revision):
     order = load(folder / "dispatch.json")
-    if order.get("base") != revision or order.get("source") != "gemini_mcp":
+    if order.get("base") != revision or order.get("source") not in ("gemini_mcp", "gemini_reply"):
         raise WorkflowError("工作器必须从工单记录的候选启动。")
     return order
 
@@ -743,7 +774,9 @@ def collaboration_status(args):
     origin = plan.get("takeover_origin")
     pending = [item for item, row in round_acceptance(args, plan).items()
                if row.get("design") and review_items.get(item, {}).get("verdict") != "pass"]
-    return {"status": "collaboration_status", "candidate": revision,
+    pending_play = [key for key, row in round_acceptance(args, plan).items()
+                    if "experience" in row and not experience_passed(args.round, revision, key, row["experience"])]
+    return {"status": "collaboration_status", "candidate": revision, "experience_pending": pending_play,
             "incidents": incidents, "orders": orders, "takeover_basis": origin, "design_pending": pending}
 
 
@@ -843,7 +876,7 @@ def scoped_verdict(result, rows, evidence):
             raise WorkflowError(f"{item} 缺逐项结论或具体观察。")
         items[item] = {key: row[key] for key in ("verdict", "observation")}
     verdicts = {row["verdict"] for row in items.values()}
-    if result.get("source") == "gemini_mcp":
+    if result.get("source") in ("gemini_mcp", "gemini_reply"):
         verdict = "changes"
     elif "changes" in verdicts:
         verdict = "changes"
@@ -896,7 +929,7 @@ def review(args):
         isinstance(result.get("observations"), str) and result["observations"].strip()
     ):
         raise WorkflowError("设计复审缺少有效结论。")
-    if result.get("source") == "gemini_mcp":
+    if result.get("source") in ("gemini_mcp", "gemini_reply"):
         if head(args.project) != revision:
             raise WorkflowError("返工期间候选提交发生变化。")
         verify_paths(changes(args.project, revision), plan["allowed"])
@@ -911,12 +944,50 @@ def review(args):
     return {"status": "design_" + result["verdict"], "candidate": revision, **details}
 
 
+def playtest(args):
+    plan, revision = candidate(args)
+    row = round_acceptance(args, plan).get(args.item)
+    if not row or not row.get("experience"):
+        raise WorkflowError("请选开工清单中声明了 experience 的项目。")
+    report = load(args.evidence)
+    if not isinstance(report, dict) or report.get("candidate") != revision or report.get("item") != args.item:
+        raise WorkflowError("试玩记录与候选版本或验收项不符。")
+    verdict = report.get("verdict")
+    if verdict not in ("pass", "changes", "insufficient"):
+        raise WorkflowError("试玩结论需要 pass、changes 或 insufficient。")
+    for key in ("entry", "input", "baseline", "observed", "reason", "trace"):
+        if not isinstance(report.get(key), str) or not report[key].strip():
+            raise WorkflowError(f"试玩记录缺少 {key}。")
+    trace = (args.evidence.parent / report["trace"]).resolve()
+    if trace == args.evidence.resolve():
+        raise WorkflowError("请附独立的操作日志、录像或试玩记录。")
+    folder = new_attempt(args.round / f"playtest-{revision}" / args.item)
+    evidence = snapshot(trace, folder, "trace" + trace.suffix)
+    save(folder / "result.json", {"candidate": revision, "item": args.item,
+         "goal": row["experience"], "report": report, "trace": evidence, "at": now()})
+    return {"status": "experience_" + verdict, "candidate": revision, "item": args.item}
+
+
+def experience_passed(directory, revision, item, goal):
+    try:
+        folder = latest(directory / f"playtest-{revision}" / item)
+        record = load(folder / "result.json")
+        trace = record["trace"]
+        return (record["candidate"] == revision and record["item"] == item
+                and record["goal"] == goal and record["report"]["verdict"] == "pass"
+                and digest(folder / trace["file"]) == trace["sha256"])
+    except (WorkflowError, OSError, KeyError, ValueError, TypeError):
+        return False
+
+
 def check(args):
     plan, revision = candidate(args)
     rows = round_acceptance(args, plan)
     if not rows:
         raise WorkflowError("旧轮次只有整轮回执。保留历史结果，新建带逐项验收清单的轮次再收口。")
     for item, row in rows.items():
+        if "experience" in row and not experience_passed(args.round, revision, item, row["experience"]):
+            raise WorkflowError(f"{item} 缺同版本体验通过记录或证据已变化。")
         if "test" not in row:
             continue
         try:
@@ -960,6 +1031,8 @@ def main():
     start.add_argument("--acceptance", type=Path, required=True)
     start.add_argument("--image", type=Path, action="append", required=True)
     start.add_argument("--allow", action="append", required=True)
+    start.add_argument("--dispatch-via", choices=("reply", "mcp"), default="reply",
+                       help="Gemini visual order transport, fixed for this round")
     start.add_argument("--direct-art", choices=("interface", "world"),
                        help="Let Gemini issue scoped visual work orders")
     start.add_argument("--gameplay-lock", type=Path, help="Approved gameplay and implementation constraints")
@@ -984,6 +1057,10 @@ def main():
     visual.add_argument("--evidence", type=Path, required=True)
     visual.add_argument("--image", type=Path, action="append", default=[])
     visual.set_defaults(func=review)
+    play = commands.add_parser("playtest")
+    play.add_argument("--item", required=True)
+    play.add_argument("--evidence", type=Path, required=True)
+    play.set_defaults(func=playtest)
     commands.add_parser("check").set_defaults(func=check)
     commands.add_parser("status").set_defaults(func=collaboration_status)
     args = parser.parse_args()
@@ -999,6 +1076,8 @@ def main():
                 raise WorkflowError("交接目录放在候选项目外。")
         result = args.func(args)
         emit(result)
+        if args.action == "playtest":
+            return int(result["status"] != "experience_pass")
         return int(args.action == "review" and result["status"] != "design_pass")
     except (WorkflowError, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
         emit({"status": "error", "error": str(exc)})

@@ -2,12 +2,14 @@
 
 一个「Gemini 出设计与复审 + 主控模型派工、实现、实玩验收」的游戏协作 Skill。仓库按宿主分成两个目录，**两份内容互相独立，按你手上的工具选一个装**。
 
+方向未定时，双方都可以自由提想法。需要独立判断时，双方看同一份原始材料，各自留下初稿再讨论。确认方向后，界面派工结合游戏控件动效和 Google 前端指南。涉及玩家选择的改动增加实玩记录。详见[更新日志](CHANGELOG.md)。
+
 ## 我该装哪一份
 
 | 你的环境 | 目录 | 技能名 | 调用方式 | 版本 | 装到哪 |
 |---|---|---|---|---|---|
-| Codex CLI | [`codex/`](codex/) | `multi-model-teamwork` | `$multi-model-teamwork` | v0.3.0 | `~/.codex/skills/` 或 `~/.agents/skills/` |
-| Paean Harness / DeepSeek Harness（DSH） | [`dsh/`](dsh/) | `dsh-gemini-teamwork` | `/dsh-gemini-teamwork` | v0.1.0 | `~/.paean-harness/skills/` |
+| Codex CLI | [`codex/`](codex/) | `multi-model-teamwork` | `$multi-model-teamwork` | v0.4.0 | `~/.codex/skills/` 或 `~/.agents/skills/` |
+| Paean Harness / DeepSeek Harness（DSH） | [`dsh/`](dsh/) | `dsh-gemini-teamwork` | `/dsh-gemini-teamwork` | v0.2.0 | `~/.paean-harness/skills/` |
 
 按这几个问题判断：
 
@@ -21,11 +23,11 @@
 
 ```
 multi-model-teamwork/
-├── codex/          # Codex 版（v0.3.0），内容与拆分前完全一致
+├── codex/          # Codex 版（v0.4.0）
 │   ├── SKILL.md
 │   ├── references/ scripts/ rules/ templates/ tests/ agents/
 │   └── README.md   # 本版的安装、更新与实测范围
-├── dsh/            # Paean / DSH 版（v0.1.0）
+├── dsh/            # Paean / DSH 版（v0.2.0）
 │   ├── SKILL.md
 │   ├── references/ scripts/ rules/
 │   └── README.md   # 本版的安装、更新与调用方式
